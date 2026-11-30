@@ -143,9 +143,10 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
 
     internal static void DisposeAsyncSync(IAsyncDisposable asyncDisposable)
     {
-        if (SynchronizationContext.Current is not null)
+        if (SynchronizationContext.Current is not null ||
+            !ReferenceEquals(TaskScheduler.Current, TaskScheduler.Default))
         {
-            Task.Run(() => asyncDisposable.DisposeAsync().AsTask()).GetAwaiter().GetResult();
+            Task.Run(async () => await asyncDisposable.DisposeAsync().ConfigureAwait(false)).GetAwaiter().GetResult();
             return;
         }
 
@@ -162,7 +163,50 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
 
     public void Dispose()
     {
-        DisposeAsyncSync(this);
+        object[] instances;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_instances.Count == 0)
+            {
+                return;
+            }
+
+            instances = _instances.Values.ToArray();
+            _instances.Clear();
+        }
+
+        List<Exception>? disposalExceptions = null;
+        foreach (var instance in instances)
+        {
+            try
+            {
+                switch (instance)
+                {
+                    case IAsyncDisposable asyncDisposable:
+                        DisposeAsyncSync(asyncDisposable);
+                        break;
+                    case IDisposable disposable:
+                        disposable.Dispose();
+                        break;
+                }
+            }
+            catch (Exception exception)
+            {
+                (disposalExceptions ??= new List<Exception>()).Add(exception);
+            }
+        }
+
+        if (disposalExceptions is { Count: 1 })
+        {
+            ExceptionDispatchInfo.Capture(disposalExceptions[0]).Throw();
+        }
+
+        if (disposalExceptions is { Count: > 1 })
+        {
+            throw new AggregateException("One or more open-generic request handlers failed during disposal.", disposalExceptions);
+        }
     }
 
     public async ValueTask DisposeAsync()

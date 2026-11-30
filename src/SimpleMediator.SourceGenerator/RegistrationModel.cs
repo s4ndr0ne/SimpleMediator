@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Text;
 
 namespace SimpleMediator.SourceGenerator;
 
@@ -18,7 +19,7 @@ internal sealed class RegistrationModel : IEquatable<RegistrationModel>
         IReadOnlyList<string> notifications,
         IReadOnlyList<Registration> handlers,
         IReadOnlyList<Registration> behaviors,
-        IReadOnlyList<Diagnostic> diagnostics)
+        IReadOnlyList<ReportedDiagnostic> diagnostics)
     {
         UsesGeneratedEntryPoint = usesGeneratedEntryPoint;
         ExportedModuleName = exportedModuleName;
@@ -54,7 +55,7 @@ internal sealed class RegistrationModel : IEquatable<RegistrationModel>
 
     public IReadOnlyList<Registration> Behaviors { get; }
 
-    public IReadOnlyList<Diagnostic> Diagnostics { get; }
+    public IReadOnlyList<ReportedDiagnostic> Diagnostics { get; }
 
     public bool Equals(RegistrationModel? other)
     {
@@ -159,6 +160,193 @@ internal readonly struct Registration : IEquatable<Registration>
             var hash = StringComparer.Ordinal.GetHashCode(Service);
             hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(Implementation);
             hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(Key);
+            return hash;
+        }
+    }
+}
+
+/// <summary>
+/// Value-equatable diagnostic representation that retains no <see cref="SyntaxTree"/> or
+/// <see cref="Compilation"/> reference across incremental generator runs.
+/// </summary>
+internal readonly struct ReportedDiagnostic : IEquatable<ReportedDiagnostic>
+{
+    private ReportedDiagnostic(
+        DiagnosticDescriptor descriptor,
+        bool hasLocation,
+        int syntaxTreeIndex,
+        string filePath,
+        TextSpan textSpan,
+        LinePositionSpan lineSpan,
+        string[] messageArgs)
+    {
+        Descriptor = descriptor;
+        HasLocation = hasLocation;
+        SyntaxTreeIndex = syntaxTreeIndex;
+        FilePath = filePath;
+        TextSpan = textSpan;
+        LineSpan = lineSpan;
+        MessageArgs = messageArgs;
+    }
+
+    public DiagnosticDescriptor Descriptor { get; }
+
+    public bool HasLocation { get; }
+
+    public int SyntaxTreeIndex { get; }
+
+    public string FilePath { get; }
+
+    public TextSpan TextSpan { get; }
+
+    public LinePositionSpan LineSpan { get; }
+
+    public string[] MessageArgs { get; }
+
+    public static ReportedDiagnostic Create(
+        Compilation? compilation,
+        DiagnosticDescriptor descriptor,
+        Location? location,
+        params string[] messageArgs)
+    {
+        if (location is { IsInSource: true, SourceTree: { } sourceTree })
+        {
+            var mapped = location.GetLineSpan();
+            var treeIndex = -1;
+            if (compilation is not null)
+            {
+                var idx = 0;
+                foreach (var candidate in compilation.SyntaxTrees)
+                {
+                    if (ReferenceEquals(candidate, sourceTree))
+                    {
+                        treeIndex = idx;
+                        break;
+                    }
+
+                    idx++;
+                }
+            }
+
+            return new ReportedDiagnostic(
+                descriptor,
+                hasLocation: true,
+                treeIndex,
+                sourceTree.FilePath ?? string.Empty,
+                location.SourceSpan,
+                mapped.Span,
+                messageArgs);
+        }
+
+        return new ReportedDiagnostic(
+            descriptor,
+            hasLocation: false,
+            -1,
+            string.Empty,
+            default,
+            default,
+            messageArgs);
+    }
+
+    public Diagnostic ToDiagnostic(Compilation currentCompilation)
+    {
+        var location = ResolveLocation(currentCompilation);
+        if (MessageArgs.Length == 0)
+        {
+            return Diagnostic.Create(Descriptor, location);
+        }
+
+        var args = new object?[MessageArgs.Length];
+        for (var i = 0; i < MessageArgs.Length; i++)
+        {
+            args[i] = MessageArgs[i];
+        }
+
+        return Diagnostic.Create(Descriptor, location, args);
+    }
+
+    private Location ResolveLocation(Compilation currentCompilation)
+    {
+        if (!HasLocation)
+        {
+            return Location.None;
+        }
+
+        SyntaxTree? matchedTree = null;
+        if (FilePath.Length > 0)
+        {
+            foreach (var tree in currentCompilation.SyntaxTrees)
+            {
+                if (string.Equals(tree.FilePath, FilePath, StringComparison.Ordinal))
+                {
+                    matchedTree = tree;
+                    break;
+                }
+            }
+        }
+        else if (SyntaxTreeIndex >= 0)
+        {
+            var idx = 0;
+            foreach (var tree in currentCompilation.SyntaxTrees)
+            {
+                if (idx == SyntaxTreeIndex)
+                {
+                    matchedTree = tree;
+                    break;
+                }
+
+                idx++;
+            }
+        }
+
+        if (matchedTree is not null)
+        {
+            var treeLength = matchedTree.Length;
+            var span = TextSpan.End <= treeLength
+                ? TextSpan
+                : new TextSpan(Math.Min(TextSpan.Start, treeLength), 0);
+            return Location.Create(matchedTree, span);
+        }
+
+        return Location.Create(FilePath, TextSpan, LineSpan);
+    }
+
+    public bool Equals(ReportedDiagnostic other)
+    {
+        if (!Descriptor.Equals(other.Descriptor) ||
+            HasLocation != other.HasLocation ||
+            SyntaxTreeIndex != other.SyntaxTreeIndex ||
+            !string.Equals(FilePath, other.FilePath, StringComparison.Ordinal) ||
+            !TextSpan.Equals(other.TextSpan) ||
+            !LineSpan.Equals(other.LineSpan) ||
+            MessageArgs.Length != other.MessageArgs.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < MessageArgs.Length; i++)
+        {
+            if (!string.Equals(MessageArgs[i], other.MessageArgs[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public override bool Equals(object? obj) => obj is ReportedDiagnostic other && Equals(other);
+
+    public override int GetHashCode()
+    {
+        unchecked
+        {
+            var hash = Descriptor.GetHashCode();
+            hash = (hash * 397) ^ (HasLocation ? 1 : 0);
+            hash = (hash * 397) ^ StringComparer.Ordinal.GetHashCode(FilePath);
+            hash = (hash * 397) ^ TextSpan.GetHashCode();
+            hash = (hash * 397) ^ LineSpan.GetHashCode();
+            hash = (hash * 397) ^ MessageArgs.Length;
             return hash;
         }
     }

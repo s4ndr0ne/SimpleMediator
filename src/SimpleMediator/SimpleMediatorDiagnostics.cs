@@ -1,6 +1,7 @@
 #if !NETSTANDARD2_0
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
 #endif
 
 namespace SimpleMediator;
@@ -38,8 +39,14 @@ public static class SimpleMediatorDiagnostics
             unit: "ms",
             description: "Duration of mediator notification publishing in milliseconds.");
 
+    internal static readonly Histogram<double> StreamDuration =
+        Meter.CreateHistogram<double>(
+            "mediator.stream.duration",
+            unit: "ms",
+            description: "Duration of mediator stream request enumeration in milliseconds.");
+
     internal static bool HasTelemetryListeners()
-        => ActivitySource.HasListeners() || RequestDuration.Enabled || NotificationDuration.Enabled;
+        => ActivitySource.HasListeners() || RequestDuration.Enabled || NotificationDuration.Enabled || StreamDuration.Enabled;
 
     private static readonly KeyValuePair<string, object?> StatusOkTag = new("mediator.status", "ok");
     private static readonly KeyValuePair<string, object?> StatusCanceledTag = new("mediator.status", "canceled");
@@ -150,6 +157,139 @@ public static class SimpleMediatorDiagnostics
             }
 
             throw;
+        }
+    }
+
+    internal static async IAsyncEnumerable<TResponse> TraceStreamAsync<TRequest, TResponse>(
+        Func<CancellationToken, IAsyncEnumerable<TResponse>> execute,
+        CancellationToken createStreamToken,
+        [EnumeratorCancellation] CancellationToken enumeratorToken = default)
+    {
+        using var activity = ActivitySource.StartActivity(TelemetryMetadata<TRequest>.Name, ActivityKind.Internal);
+        activity?.SetTag("mediator.request.type", TelemetryMetadata<TRequest>.FullName);
+        var startTimestamp = Stopwatch.GetTimestamp();
+
+        var (effectiveToken, linkedCts) = CombineTokens(createStreamToken, enumeratorToken);
+        var completed = false;
+        var failed = false;
+
+        try
+        {
+            IAsyncEnumerable<TResponse> stream;
+            try
+            {
+                stream = execute(effectiveToken);
+            }
+            catch (OperationCanceledException)
+            {
+                failed = true;
+                RecordStreamCanceled<TRequest>(activity, startTimestamp);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                failed = true;
+                RecordStreamError<TRequest>(activity, startTimestamp, ex);
+                throw;
+            }
+
+            var enumerator = stream.GetAsyncEnumerator(effectiveToken);
+            try
+            {
+                while (true)
+                {
+                    bool hasNext;
+                    try
+                    {
+                        hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        failed = true;
+                        RecordStreamCanceled<TRequest>(activity, startTimestamp);
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        failed = true;
+                        RecordStreamError<TRequest>(activity, startTimestamp, ex);
+                        throw;
+                    }
+
+                    if (!hasNext)
+                    {
+                        completed = true;
+                        break;
+                    }
+
+                    yield return enumerator.Current;
+                }
+            }
+            finally
+            {
+                await enumerator.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            linkedCts?.Dispose();
+            if (!failed)
+            {
+                activity?.SetStatus(ActivityStatusCode.Ok);
+                if (StreamDuration.Enabled)
+                {
+                    var elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+                    StreamDuration.Record(
+                        elapsedMs,
+                        TelemetryMetadata<TRequest>.RequestTypeTag,
+                        completed ? StatusOkTag : StatusCanceledTag);
+                }
+            }
+        }
+    }
+
+    internal static (CancellationToken Token, CancellationTokenSource? LinkedCts) CombineTokens(
+        CancellationToken first,
+        CancellationToken second)
+    {
+        if (!second.CanBeCanceled || second.Equals(first))
+        {
+            return (first, null);
+        }
+
+        if (!first.CanBeCanceled)
+        {
+            return (second, null);
+        }
+
+        var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(first, second);
+        return (linkedCts.Token, linkedCts);
+    }
+
+    private static void RecordStreamCanceled<TRequest>(Activity? activity, long startTimestamp)
+    {
+        activity?.SetStatus(ActivityStatusCode.Error, "Canceled");
+        if (StreamDuration.Enabled)
+        {
+            var elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+            StreamDuration.Record(
+                elapsedMs,
+                TelemetryMetadata<TRequest>.RequestTypeTag,
+                StatusCanceledTag);
+        }
+    }
+
+    private static void RecordStreamError<TRequest>(Activity? activity, long startTimestamp, Exception ex)
+    {
+        activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+        if (StreamDuration.Enabled)
+        {
+            var elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+            StreamDuration.Record(
+                elapsedMs,
+                TelemetryMetadata<TRequest>.RequestTypeTag,
+                StatusErrorTag,
+                new KeyValuePair<string, object?>("error.type", ex.GetType().FullName));
         }
     }
 #endif

@@ -421,6 +421,212 @@ public sealed class OutboxTests
         }
     }
 
+    [Fact]
+    public async Task Queued_message_renews_on_time_without_handoff_gap_when_dispatch_starts()
+    {
+        var firstMessage = new OutboxMessage(Guid.NewGuid(), nameof(SampleNotification), "first", DateTimeOffset.UtcNow);
+        var secondMessage = new OutboxMessage(Guid.NewGuid(), nameof(SampleNotification), "second", DateTimeOffset.UtcNow);
+        var store = new HandoffGapOutboxStore(firstMessage, secondMessage);
+        var services = new ServiceCollection();
+        services.AddSingleton<IOutboxStore>(store);
+        services.AddSingleton<IOutboxSerializer, TestOutboxSerializer>();
+        services.AddSingleton<IPublisher>(new FixedDelayPublisher(TimeSpan.FromMilliseconds(110)));
+        services.AddSimpleMediatorOutbox(options =>
+        {
+            options.ClaimFullBatch = true;
+            options.BatchSize = 2;
+            options.MaxDegreeOfParallelism = 1;
+            options.LeaseDuration = TimeSpan.FromMilliseconds(220);
+            options.LeaseRenewalInterval = TimeSpan.FromMilliseconds(130);
+            options.PollingInterval = TimeSpan.FromSeconds(10);
+        });
+        using var provider = services.BuildServiceProvider();
+
+        var worker = provider.GetServices<IHostedService>().Single();
+        await worker.StartAsync(CancellationToken.None);
+
+        try
+        {
+            await store.SecondProcessed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(store.SecondRenewals >= 1);
+            Assert.True(store.SecondFinishedAtUtc <= store.SecondExpiresAtUtc);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task Worker_still_marks_message_processed_when_in_flight_renewal_throws_non_OCE_on_cancellation()
+    {
+        var message = new OutboxMessage(Guid.NewGuid(), nameof(SampleNotification), "db-cancel", DateTimeOffset.UtcNow);
+        var store = new DbCancelRenewalOutboxStore(message);
+        var services = new ServiceCollection();
+        services.AddSingleton<IOutboxStore>(store);
+        services.AddSingleton<IOutboxSerializer, TestOutboxSerializer>();
+        services.AddSingleton<IPublisher>(new CompleteOnRenewalPublisher(store));
+        services.AddSimpleMediatorOutbox(options =>
+        {
+            options.LeaseDuration = TimeSpan.FromSeconds(10);
+            options.LeaseRenewalInterval = TimeSpan.FromMilliseconds(25);
+            options.PollingInterval = TimeSpan.FromSeconds(10);
+        });
+        using var provider = services.BuildServiceProvider();
+
+        var worker = provider.GetServices<IHostedService>().Single();
+        await worker.StartAsync(CancellationToken.None);
+
+        try
+        {
+            await store.Processed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, store.MarkProcessedCount);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task PulseOnEnqueue_false_defers_wakeup_until_explicit_signal_pulse()
+    {
+        var store = new DynamicOutboxStore();
+        var publisher = new TestPublisher();
+        var services = new ServiceCollection();
+        services.AddSingleton<IOutboxStore>(store);
+        services.AddSingleton<IOutboxSerializer, TestOutboxSerializer>();
+        services.AddSingleton<IPublisher>(publisher);
+        services.AddSimpleMediatorOutbox(options =>
+        {
+            options.PollingInterval = TimeSpan.FromHours(1);
+            options.PulseOnEnqueue = false;
+        });
+        using var provider = services.BuildServiceProvider();
+
+        var worker = provider.GetServices<IHostedService>().Single();
+        await worker.StartAsync(CancellationToken.None);
+
+        try
+        {
+            await store.FirstPollCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using var scope = provider.CreateScope();
+            var outbox = scope.ServiceProvider.GetRequiredService<IOutboxPublisher>();
+            await outbox.EnqueueAsync(new SampleNotification("after-commit"));
+
+            await Task.Delay(50);
+            Assert.False(publisher.Published.Task.IsCompleted);
+
+            provider.GetRequiredService<IOutboxSignal>().Pulse();
+            var published = await publisher.Published.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(new SampleNotification("after-commit"), published);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    private sealed class HandoffGapOutboxStore(OutboxMessage first, OutboxMessage second) : IOutboxStore
+    {
+        private int _claimed;
+        public int SecondRenewals;
+        public DateTimeOffset SecondExpiresAtUtc;
+        public DateTimeOffset SecondFinishedAtUtc;
+        public TaskCompletionSource SecondProcessed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task EnqueueAsync(OutboxMessage message, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<IReadOnlyList<OutboxLease>> ClaimBatchAsync(int batchSize, DateTimeOffset nowUtc, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref _claimed, 1) == 0)
+            {
+                SecondExpiresAtUtc = nowUtc.Add(leaseDuration);
+                return Task.FromResult<IReadOnlyList<OutboxLease>>([new(first, Guid.NewGuid()), new(second, Guid.NewGuid())]);
+            }
+
+            return Task.FromResult<IReadOnlyList<OutboxLease>>([]);
+        }
+
+        public Task<bool> RenewLeaseAsync(OutboxLease lease, DateTimeOffset nowUtc, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
+        {
+            if (lease.Message.Id == second.Id)
+            {
+                Interlocked.Increment(ref SecondRenewals);
+                SecondExpiresAtUtc = nowUtc.Add(leaseDuration);
+            }
+
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> MarkProcessedAsync(OutboxLease lease, DateTimeOffset processedAtUtc, CancellationToken cancellationToken = default)
+        {
+            if (lease.Message.Id == second.Id)
+            {
+                SecondFinishedAtUtc = processedAtUtc;
+                SecondProcessed.TrySetResult();
+            }
+
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> MarkFailedAsync(OutboxLease lease, DateTimeOffset retryAtUtc, string error, CancellationToken cancellationToken = default)
+            => Task.FromResult(true);
+    }
+
+    private sealed class FixedDelayPublisher(TimeSpan delay) : IPublisher
+    {
+        public Task Publish<TNotification>(TNotification notification, CancellationToken cancellationToken = default)
+            where TNotification : INotification
+            => Task.Delay(delay, cancellationToken);
+    }
+
+    private sealed class DbCancelRenewalOutboxStore(OutboxMessage message) : IOutboxStore
+    {
+        private int _claimed;
+        public int MarkProcessedCount;
+        public TaskCompletionSource RenewalStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Processed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task EnqueueAsync(OutboxMessage outboxMessage, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<IReadOnlyList<OutboxLease>> ClaimBatchAsync(int batchSize, DateTimeOffset nowUtc, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
+            => Interlocked.Exchange(ref _claimed, 1) == 0
+                ? Task.FromResult<IReadOnlyList<OutboxLease>>([new(message, Guid.NewGuid())])
+                : Task.FromResult<IReadOnlyList<OutboxLease>>([]);
+
+        public async Task<bool> RenewLeaseAsync(OutboxLease lease, DateTimeOffset nowUtc, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
+        {
+            RenewalStarted.TrySetResult();
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw new InvalidOperationException("57014: statement canceled due to user request");
+            }
+        }
+
+        public Task<bool> MarkProcessedAsync(OutboxLease lease, DateTimeOffset processedAtUtc, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref MarkProcessedCount);
+            Processed.TrySetResult();
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> MarkFailedAsync(OutboxLease lease, DateTimeOffset retryAtUtc, string error, CancellationToken cancellationToken = default)
+            => Task.FromResult(true);
+    }
+
+    private sealed class CompleteOnRenewalPublisher(DbCancelRenewalOutboxStore store) : IPublisher
+    {
+        public async Task Publish<TNotification>(TNotification notification, CancellationToken cancellationToken = default)
+            where TNotification : INotification
+            => await store.RenewalStarted.Task.WaitAsync(cancellationToken);
+    }
+
     private sealed class QueuedLeaseRenewalOutboxStore(OutboxMessage first, OutboxMessage second) : IOutboxStore
     {
         private readonly OutboxLease[] _leases = [new(first, Guid.NewGuid()), new(second, Guid.NewGuid())];

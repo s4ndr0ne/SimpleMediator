@@ -32,15 +32,17 @@ internal sealed class OutboxDispatcherService(
                 if (_options.ClaimFullBatch)
                 {
                     IReadOnlyList<OutboxLease> messages;
+                    DateTimeOffset claimedAtUtc;
                     try
                     {
                         var scope = scopeFactory.CreateAsyncScope();
                         await using (scope.ConfigureAwait(false))
                         {
                             var store = scope.ServiceProvider.GetRequiredService<IOutboxStore>();
+                            claimedAtUtc = _timeProvider.GetUtcNow();
                             messages = await store.ClaimBatchAsync(
                                 _options.BatchSize,
-                                _timeProvider.GetUtcNow(),
+                                claimedAtUtc,
                                 _options.LeaseDuration,
                                 stoppingToken).ConfigureAwait(false);
                         }
@@ -59,23 +61,31 @@ internal sealed class OutboxDispatcherService(
                     if (messages.Count > 0)
                     {
                         dispatchedAny = true;
-                        shouldBackoff = !await DispatchBatchAsync(messages, stoppingToken).ConfigureAwait(false);
+                        shouldBackoff = !await DispatchBatchAsync(messages, claimedAtUtc, stoppingToken).ConfigureAwait(false);
                     }
+                }
+                else if (_options.MaxDegreeOfParallelism > 1 && _options.BatchSize > 1)
+                {
+                    var (anyDispatched, backoff) = await ClaimAndDispatchConcurrentlyAsync(stoppingToken).ConfigureAwait(false);
+                    dispatchedAny = anyDispatched;
+                    shouldBackoff = backoff;
                 }
                 else
                 {
                     for (var dispatchedCount = 0; dispatchedCount < _options.BatchSize; dispatchedCount++)
                     {
                         IReadOnlyList<OutboxLease> messages;
+                        DateTimeOffset claimedAtUtc;
                         try
                         {
                             var scope = scopeFactory.CreateAsyncScope();
                             await using (scope.ConfigureAwait(false))
                             {
                                 var store = scope.ServiceProvider.GetRequiredService<IOutboxStore>();
+                                claimedAtUtc = _timeProvider.GetUtcNow();
                                 messages = await store.ClaimBatchAsync(
                                     1,
-                                    _timeProvider.GetUtcNow(),
+                                    claimedAtUtc,
                                     _options.LeaseDuration,
                                     stoppingToken).ConfigureAwait(false);
                             }
@@ -97,7 +107,7 @@ internal sealed class OutboxDispatcherService(
                         }
 
                         dispatchedAny = true;
-                        if (!await DispatchBatchAsync(messages, stoppingToken).ConfigureAwait(false))
+                        if (!await DispatchBatchAsync(messages, claimedAtUtc, stoppingToken).ConfigureAwait(false))
                         {
                             shouldBackoff = true;
                             break;
@@ -123,21 +133,97 @@ internal sealed class OutboxDispatcherService(
         }
     }
 
-    private async Task<bool> DispatchBatchAsync(IReadOnlyList<OutboxLease> messages, CancellationToken stoppingToken)
+    private async Task<(bool DispatchedAny, bool ShouldBackoff)> ClaimAndDispatchConcurrentlyAsync(CancellationToken stoppingToken)
+    {
+        var remainingBudget = _options.BatchSize;
+        var dispatchedAny = 0;
+        var shouldBackoff = 0;
+        var stopClaiming = 0;
+        var workerCount = Math.Min(_options.MaxDegreeOfParallelism, _options.BatchSize);
+        var workers = new Task[workerCount];
+
+        for (var w = 0; w < workerCount; w++)
+        {
+            workers[w] = RunClaimSlotAsync();
+        }
+
+        await Task.WhenAll(workers).ConfigureAwait(false);
+        return (Volatile.Read(ref dispatchedAny) != 0, Volatile.Read(ref shouldBackoff) != 0);
+
+        async Task RunClaimSlotAsync()
+        {
+            while (Volatile.Read(ref stopClaiming) == 0 && Interlocked.Decrement(ref remainingBudget) >= 0)
+            {
+                IReadOnlyList<OutboxLease> messages;
+                DateTimeOffset claimedAtUtc;
+                try
+                {
+                    var scope = scopeFactory.CreateAsyncScope();
+                    await using (scope.ConfigureAwait(false))
+                    {
+                        var store = scope.ServiceProvider.GetRequiredService<IOutboxStore>();
+                        claimedAtUtc = _timeProvider.GetUtcNow();
+                        messages = await store.ClaimBatchAsync(
+                            1,
+                            claimedAtUtc,
+                            _options.LeaseDuration,
+                            stoppingToken).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception exception)
+                {
+                    OutboxLog.ClaimBatchFailed(_logger, exception);
+                    Volatile.Write(ref shouldBackoff, 1);
+                    Volatile.Write(ref stopClaiming, 1);
+                    return;
+                }
+
+                if (messages.Count == 0)
+                {
+                    Volatile.Write(ref stopClaiming, 1);
+                    return;
+                }
+
+                Volatile.Write(ref dispatchedAny, 1);
+                if (!await DispatchBatchAsync(messages, claimedAtUtc, stoppingToken).ConfigureAwait(false))
+                {
+                    Volatile.Write(ref shouldBackoff, 1);
+                    Volatile.Write(ref stopClaiming, 1);
+                    return;
+                }
+            }
+        }
+    }
+
+    private async Task<bool> DispatchBatchAsync(
+        IReadOnlyList<OutboxLease> messages,
+        DateTimeOffset claimedAtUtc,
+        CancellationToken stoppingToken)
     {
         if (messages.Count == 1)
         {
             stoppingToken.ThrowIfCancellationRequested();
-            return await DispatchAsync(messages[0], stoppingToken).ConfigureAwait(false);
+            return await DispatchAsync(messages[0], claimedAtUtc, stoppingToken).ConfigureAwait(false);
         }
 
         // 0 = queued, 1 = dispatching, 2 = lease lost while queued
         var leaseStates = new int[messages.Count];
+        var lastRenewedUtcTicks = new long[messages.Count];
+        var initialTicks = claimedAtUtc.UtcTicks;
+        for (var i = 0; i < messages.Count; i++)
+        {
+            lastRenewedUtcTicks[i] = initialTicks;
+        }
+
         var leaseGates = Enumerable.Range(0, messages.Count)
             .Select(static _ => new SemaphoreSlim(1, 1))
             .ToArray();
         using var queueHeartbeatStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var queueHeartbeat = RenewQueuedLeasesAsync(messages, leaseStates, leaseGates, queueHeartbeatStop.Token);
+        var queueHeartbeat = RenewQueuedLeasesAsync(messages, leaseStates, lastRenewedUtcTicks, leaseGates, queueHeartbeatStop.Token);
         var setupFailed = 0;
 
         try
@@ -150,11 +236,13 @@ internal sealed class OutboxDispatcherService(
                     stoppingToken.ThrowIfCancellationRequested();
                     await leaseGates[i].WaitAsync(stoppingToken).ConfigureAwait(false);
                     var shouldDispatch = false;
+                    DateTimeOffset leaseLastRenewedAtUtc = claimedAtUtc;
                     try
                     {
                         if (Volatile.Read(ref leaseStates[i]) == 0)
                         {
                             Volatile.Write(ref leaseStates[i], 1);
+                            leaseLastRenewedAtUtc = new DateTimeOffset(Volatile.Read(ref lastRenewedUtcTicks[i]), TimeSpan.Zero);
                             shouldDispatch = true;
                         }
                     }
@@ -168,7 +256,7 @@ internal sealed class OutboxDispatcherService(
                         continue;
                     }
 
-                    if (!await DispatchAsync(messages[i], stoppingToken).ConfigureAwait(false))
+                    if (!await DispatchAsync(messages[i], leaseLastRenewedAtUtc, stoppingToken).ConfigureAwait(false))
                     {
                         Volatile.Write(ref setupFailed, 1);
                     }
@@ -189,11 +277,13 @@ internal sealed class OutboxDispatcherService(
                     {
                         await leaseGates[index].WaitAsync(ct).ConfigureAwait(false);
                         var shouldDispatch = false;
+                        DateTimeOffset leaseLastRenewedAtUtc = claimedAtUtc;
                         try
                         {
                             if (Volatile.Read(ref leaseStates[index]) == 0)
                             {
                                 Volatile.Write(ref leaseStates[index], 1);
+                                leaseLastRenewedAtUtc = new DateTimeOffset(Volatile.Read(ref lastRenewedUtcTicks[index]), TimeSpan.Zero);
                                 shouldDispatch = true;
                             }
                         }
@@ -207,7 +297,7 @@ internal sealed class OutboxDispatcherService(
                             return;
                         }
 
-                        if (!await DispatchAsync(messages[index], ct).ConfigureAwait(false))
+                        if (!await DispatchAsync(messages[index], leaseLastRenewedAtUtc, ct).ConfigureAwait(false))
                         {
                             Volatile.Write(ref setupFailed, 1);
                         }
@@ -236,6 +326,7 @@ internal sealed class OutboxDispatcherService(
     private async Task RenewQueuedLeasesAsync(
         IReadOnlyList<OutboxLease> messages,
         int[] leaseStates,
+        long[] lastRenewedUtcTicks,
         SemaphoreSlim[] leaseGates,
         CancellationToken heartbeatToken)
     {
@@ -275,12 +366,17 @@ internal sealed class OutboxDispatcherService(
                             }
 
                             var lease = messages[i];
+                            var renewAtUtc = _timeProvider.GetUtcNow();
                             var renewed = await store.RenewLeaseAsync(
                                 lease,
-                                _timeProvider.GetUtcNow(),
+                                renewAtUtc,
                                 _options.LeaseDuration,
                                 heartbeatToken).ConfigureAwait(false);
-                            if (!renewed)
+                            if (renewed)
+                            {
+                                Volatile.Write(ref lastRenewedUtcTicks[i], renewAtUtc.UtcTicks);
+                            }
+                            else
                             {
                                 Volatile.Write(ref leaseStates[i], 2);
                                 OutboxLog.LeaseLost(_logger, lease.Message.Id);
@@ -299,6 +395,11 @@ internal sealed class OutboxDispatcherService(
             }
             catch (Exception exception)
             {
+                if (heartbeatToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
                 for (var i = 0; i < messages.Count; i++)
                 {
                     await leaseGates[i].WaitAsync(CancellationToken.None).ConfigureAwait(false);
@@ -327,7 +428,10 @@ internal sealed class OutboxDispatcherService(
     private Task DelayBackoffAsync(CancellationToken stoppingToken)
         => Task.Delay(_options.PollingInterval, _timeProvider, stoppingToken);
 
-    private async Task<bool> DispatchAsync(OutboxLease lease, CancellationToken stoppingToken)
+    private async Task<bool> DispatchAsync(
+        OutboxLease lease,
+        DateTimeOffset lastRenewedAtUtc,
+        CancellationToken stoppingToken)
     {
         IOutboxStore? store = null;
         var dispatched = false;
@@ -362,7 +466,7 @@ internal sealed class OutboxDispatcherService(
                 }
 
                 dispatched = true;
-                await DispatchLeasedMessageAsync(lease, store, serializer, publisher, stoppingToken).ConfigureAwait(false);
+                await DispatchLeasedMessageAsync(lease, lastRenewedAtUtc, store, serializer, publisher, stoppingToken).ConfigureAwait(false);
                 return true;
             }
         }
@@ -385,6 +489,7 @@ internal sealed class OutboxDispatcherService(
 
     private async Task DispatchLeasedMessageAsync(
         OutboxLease lease,
+        DateTimeOffset lastRenewedAtUtc,
         IOutboxStore store,
         IOutboxSerializer serializer,
         IPublisher publisher,
@@ -407,7 +512,7 @@ internal sealed class OutboxDispatcherService(
             if (!publishTask.IsCompleted)
             {
                 using var heartbeatStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                var heartbeat = RenewLeaseUntilStoppedAsync(lease, heartbeatStop.Token);
+                var heartbeat = RenewLeaseUntilStoppedAsync(lease, lastRenewedAtUtc, heartbeatStop.Token);
                 try
                 {
                     if (await Task.WhenAny(publishTask, heartbeat).ConfigureAwait(false) == heartbeat
@@ -462,24 +567,33 @@ internal sealed class OutboxDispatcherService(
 
     private async Task<bool> RenewLeaseUntilStoppedAsync(
         OutboxLease lease,
+        DateTimeOffset lastRenewedAtUtc,
         CancellationToken heartbeatToken)
     {
+        var nextDelay = (_options.LeaseRenewalInterval - (_timeProvider.GetUtcNow() - lastRenewedAtUtc));
         while (true)
         {
             try
             {
-                await Task.Delay(_options.LeaseRenewalInterval, _timeProvider, heartbeatToken).ConfigureAwait(false);
+                if (nextDelay > TimeSpan.Zero)
+                {
+                    await Task.Delay(nextDelay, _timeProvider, heartbeatToken).ConfigureAwait(false);
+                }
+
+                var renewAtUtc = _timeProvider.GetUtcNow();
                 var scope = scopeFactory.CreateAsyncScope();
                 await using (scope.ConfigureAwait(false))
                 {
                     var store = scope.ServiceProvider.GetRequiredService<IOutboxStore>();
                     var renewed = await store.RenewLeaseAsync(
                         lease,
-                        _timeProvider.GetUtcNow(),
+                        renewAtUtc,
                         _options.LeaseDuration,
                         heartbeatToken).ConfigureAwait(false);
                     if (renewed)
                     {
+                        lastRenewedAtUtc = renewAtUtc;
+                        nextDelay = _options.LeaseRenewalInterval;
                         continue;
                     }
                 }
@@ -493,7 +607,27 @@ internal sealed class OutboxDispatcherService(
             }
             catch (Exception exception)
             {
+                // Database drivers (for example SqlClient or Npgsql) often surface token cancellation
+                // of an in-flight command as a DbException rather than OperationCanceledException.
+                // When our own cleanup cancelled heartbeatToken after publishTask completed, the lease
+                // was not lost and MarkProcessedAsync must still run.
+                if (heartbeatToken.IsCancellationRequested)
+                {
+                    return true;
+                }
+
                 OutboxLog.LeaseRenewalFailed(_logger, exception, lease.Message.Id);
+
+                var remaining = (lastRenewedAtUtc + _options.LeaseDuration) - _timeProvider.GetUtcNow();
+                if (remaining > TimeSpan.FromMilliseconds(50))
+                {
+                    var halfRemaining = TimeSpan.FromTicks(remaining.Ticks / 2);
+                    nextDelay = halfRemaining < _options.LeaseRenewalInterval
+                        ? halfRemaining
+                        : _options.LeaseRenewalInterval;
+                    continue;
+                }
+
                 return false;
             }
         }
@@ -503,9 +637,22 @@ internal sealed class OutboxDispatcherService(
     {
         try
         {
+            var delay = _options.RetryDelayProvider is { } provider
+                ? provider(lease, exception)
+                : _options.RetryDelay;
+            if (delay < TimeSpan.Zero)
+            {
+                delay = TimeSpan.Zero;
+            }
+
+            var nowUtc = _timeProvider.GetUtcNow();
+            var retryAtUtc = DateTimeOffset.MaxValue - nowUtc <= delay
+                ? DateTimeOffset.MaxValue
+                : nowUtc.Add(delay);
+
             var released = await store.MarkFailedAsync(
                 lease,
-                _timeProvider.GetUtcNow().Add(_options.RetryDelay),
+                retryAtUtc,
                 exception.ToString(),
                 CancellationToken.None).ConfigureAwait(false);
             if (!released)

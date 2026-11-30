@@ -15,6 +15,7 @@ namespace SimpleMediator.Infrastructure;
 /// </remarks>
 internal sealed class WrapperCache<TKey> where TKey : notnull
 {
+    private readonly ConcurrentDictionary<Type, PrimarySlot> _primary = new();
     private readonly ConcurrentDictionary<TKey, object> _resolved = new();
     private readonly ConcurrentDictionary<TKey, Lazy<object>> _entries = new();
 
@@ -28,8 +29,32 @@ internal sealed class WrapperCache<TKey> where TKey : notnull
         Func<TKey, object> factory)
         where TWrapper : class
     {
+        if (_primary.TryGetValue(primaryType, out var slot))
+        {
+            if (EqualityComparer<TKey>.Default.Equals(slot.Key, fullKey))
+            {
+                return (TWrapper)slot.Wrapper;
+            }
+
+            return (TWrapper)GetOrAdd(fullKey, factory);
+        }
+
         var resolved = GetOrAdd(fullKey, factory);
+        _ = _primary.TryAdd(primaryType, new PrimarySlot(fullKey, resolved));
         return (TWrapper)resolved;
+    }
+
+    private sealed class PrimarySlot
+    {
+        public PrimarySlot(TKey key, object wrapper)
+        {
+            Key = key;
+            Wrapper = wrapper;
+        }
+
+        public TKey Key { get; }
+
+        public object Wrapper { get; }
     }
 
     public object GetOrAdd(TKey key, Func<TKey, object> factory)

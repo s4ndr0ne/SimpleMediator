@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using SimpleMediator.Core;
 using SimpleMediator.Infrastructure;
@@ -44,6 +45,7 @@ internal sealed class MediatorConfiguration
     // request/response pair — never the handler instance, so scoped dependencies stay correct.
     private readonly BoundedFactoryCache<(Type Request, Type Response), OpenGenericResolution> _resolutionCache;
     private readonly BoundedFactoryCache<(Type Request, Type Response), OpenGenericResolution> _streamResolutionCache;
+    private object? _containerOwner;
     internal readonly WrapperCache<(Type Request, Type Response)> RequestHandlerWrappers = new();
     internal readonly WrapperCache<(Type Request, Type Response)> StreamRequestHandlerWrappers = new();
     internal readonly WrapperCache<Type> NotificationHandlerWrappers = new();
@@ -168,6 +170,23 @@ internal sealed class MediatorConfiguration
 
     internal void RequestValidation() => ValidationRequested = true;
 
+    internal bool TryClaimPrimaryContainer(object owner)
+        => Interlocked.CompareExchange(ref _containerOwner, owner, null) is null;
+
+    internal MediatorConfiguration CreateContainerIsolatedCopy()
+        => new(
+            NotificationPublishStrategy,
+            CustomOpenGenericRequestHandlers,
+            ResolutionCacheCapacity,
+            ValidationRequested,
+            RequireScopedMediator,
+            RequireScopedMediatorIsExplicit,
+            GeneratedRequestWrappers,
+            GeneratedStreamRequestWrappers,
+            GeneratedNotificationWrappers,
+            AllowsReflectionDispatch,
+            EnableTelemetry);
+
     /// <summary>
     /// Returns the cached set of open-generic handlers that match the given request/response
     /// pair, as pre-compiled object factories. Empty when none match.
@@ -199,7 +218,7 @@ internal sealed class MediatorConfiguration
                 factories ??= new List<OpenGenericHandlerFactory>(1);
                 factories.Add(new OpenGenericHandlerFactory(
                     closedImplementation!,
-                    ActivatorUtilities.CreateFactory(closedImplementation!, Type.EmptyTypes),
+                    CreateHandlerFactory(closedImplementation!),
                     registration.Lifetime,
                     requestType,
                     responseType));
@@ -259,7 +278,7 @@ internal sealed class MediatorConfiguration
                 factories ??= new List<OpenGenericHandlerFactory>(1);
                 factories.Add(new OpenGenericHandlerFactory(
                     closedImplementation!,
-                    ActivatorUtilities.CreateFactory(closedImplementation!, Type.EmptyTypes),
+                    CreateHandlerFactory(closedImplementation!),
                     registration.Lifetime,
                     requestType,
                     responseType));
@@ -276,7 +295,7 @@ internal sealed class MediatorConfiguration
         Type requestType,
         Type responseType)
     {
-        var innerFactory = ActivatorUtilities.CreateFactory(closedImplementation, Type.EmptyTypes);
+        var innerFactory = CreateHandlerFactory(closedImplementation);
         var innerServiceType = typeof(IValueTaskRequestHandler<,>).MakeGenericType(requestType, responseType);
         var adapterType = typeof(RequestHandlerResolver.ValueTaskRequestHandlerAdapter<,>)
             .MakeGenericType(requestType, responseType);
@@ -288,6 +307,253 @@ internal sealed class MediatorConfiguration
             return adapterFactory(provider, new[] { inner });
         };
     }
+
+    [RequiresUnreferencedCode(ServiceCollectionExtensions.ReflectionMessage)]
+    [RequiresDynamicCode(ServiceCollectionExtensions.DynamicCodeMessage)]
+    private static ObjectFactory CreateHandlerFactory(Type closedImplementation)
+    {
+        var publicCtors = closedImplementation.GetConstructors(BindingFlags.Instance | BindingFlags.Public);
+        if (closedImplementation.IsValueType && publicCtors.Length == 0)
+        {
+            return (provider, _) =>
+            {
+                ThrowHelper.ThrowIfNull(provider);
+                return Activator.CreateInstance(closedImplementation)!;
+            };
+        }
+
+        var markedCtors = publicCtors
+            .Where(static c => c.IsDefined(typeof(ActivatorUtilitiesConstructorAttribute), inherit: false))
+            .ToArray();
+
+        // Standard single-constructor reference types (without keyed parameters) use the compiled
+        // expression factory from ActivatorUtilities for fast allocation-free invocation.
+        if (!closedImplementation.IsValueType &&
+            (publicCtors.Length == 1 || markedCtors.Length == 1))
+        {
+            var singleCtor = markedCtors.Length == 1 ? markedCtors[0] : publicCtors[0];
+            if (!singleCtor.GetParameters().Any(static p => p.IsDefined(typeof(FromKeyedServicesAttribute), inherit: false)))
+            {
+                return ActivatorUtilities.CreateFactory(closedImplementation, Type.EmptyTypes);
+            }
+        }
+
+        var candidates = markedCtors.Length > 0
+            ? markedCtors
+            : publicCtors.OrderByDescending(static c => c.GetParameters().Length).ToArray();
+
+        if (candidates.Length == 0)
+        {
+            throw new InvalidOperationException(
+                $"A suitable constructor for type '{closedImplementation.FullName}' could not be located. Ensure the type is concrete and has a public constructor.");
+        }
+
+        if (markedCtors.Length > 1)
+        {
+            throw new InvalidOperationException(
+                $"Multiple constructors for type '{closedImplementation.FullName}' were marked with '[ActivatorUtilitiesConstructor]'.");
+        }
+
+        return (provider, _) => ActivateWithContainerRules(provider, closedImplementation, candidates, markedCtors.Length == 1);
+    }
+
+    private static object ActivateWithContainerRules(
+        IServiceProvider provider,
+        Type closedImplementation,
+        ConstructorInfo[] candidates,
+        bool isExplicitlyMarked)
+    {
+        ThrowHelper.ThrowIfNull(provider);
+
+        if (candidates.Length == 1 || isExplicitlyMarked)
+        {
+            return InvokeConstructor(provider, candidates[0]);
+        }
+
+        var isService = provider.GetService<IServiceProviderIsService>();
+        var isKeyedService = provider as IServiceProviderIsKeyedService ?? provider.GetService<IServiceProviderIsKeyedService>();
+
+        ConstructorInfo? bestConstructor = null;
+        HashSet<ParameterIdentity>? bestParameterTypes = null;
+
+        foreach (var candidate in candidates)
+        {
+            var parameters = candidate.GetParameters();
+            if (!CanSatisfyAllParameters(provider, isService, isKeyedService, parameters))
+            {
+                continue;
+            }
+
+            if (bestConstructor is null)
+            {
+                bestConstructor = candidate;
+            }
+            else
+            {
+                bestParameterTypes ??= BuildParameterSet(bestConstructor.GetParameters());
+                if (!bestParameterTypes.IsSupersetOf(BuildParameterSet(parameters)))
+                {
+                    throw new InvalidOperationException(
+                        $"Unable to activate type '{closedImplementation.FullName}'. The following constructors are ambiguous:" +
+                        Environment.NewLine + bestConstructor + Environment.NewLine + candidate);
+                }
+            }
+        }
+
+        if (bestConstructor is null)
+        {
+            throw new InvalidOperationException(
+                $"Unable to resolve service for type '{closedImplementation.FullName}' while attempting to activate custom open-generic handler.");
+        }
+
+        return InvokeConstructor(provider, bestConstructor);
+    }
+
+    private static bool CanSatisfyAllParameters(
+        IServiceProvider provider,
+        IServiceProviderIsService? isService,
+        IServiceProviderIsKeyedService? isKeyedService,
+        ParameterInfo[] parameters)
+    {
+        foreach (var parameter in parameters)
+        {
+            if (parameter.HasDefaultValue)
+            {
+                continue;
+            }
+
+            var keyed = parameter.GetCustomAttribute<FromKeyedServicesAttribute>(inherit: false);
+            if (keyed is not null)
+            {
+                if (isKeyedService is not null)
+                {
+                    if (!isKeyedService.IsKeyedService(parameter.ParameterType, keyed.Key))
+                    {
+                        return false;
+                    }
+                }
+                else if (provider is IKeyedServiceProvider keyedProvider)
+                {
+                    if (keyedProvider.GetKeyedService(parameter.ParameterType, keyed.Key) is null)
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            else if (isService is not null)
+            {
+                if (!isService.IsService(parameter.ParameterType))
+                {
+                    return false;
+                }
+            }
+            else if (provider.GetService(parameter.ParameterType) is null)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static object InvokeConstructor(IServiceProvider provider, ConstructorInfo constructor)
+    {
+        var parameters = constructor.GetParameters();
+        if (parameters.Length == 0)
+        {
+            return constructor.Invoke(null);
+        }
+
+        var args = new object?[parameters.Length];
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            var parameter = parameters[i];
+            var keyed = parameter.GetCustomAttribute<FromKeyedServicesAttribute>(inherit: false);
+            if (keyed is not null)
+            {
+                if (provider is not IKeyedServiceProvider keyedProvider)
+                {
+                    if (parameter.HasDefaultValue)
+                    {
+                        args[i] = parameter.DefaultValue;
+                        continue;
+                    }
+
+                    throw new InvalidOperationException(
+                        $"Unable to resolve keyed service '{parameter.ParameterType.FullName}' for constructor '{constructor}'. The service provider does not support keyed services.");
+                }
+
+                var resolvedKeyed = parameter.HasDefaultValue
+                    ? keyedProvider.GetKeyedService(parameter.ParameterType, keyed.Key)
+                    : keyedProvider.GetRequiredKeyedService(parameter.ParameterType, keyed.Key);
+                args[i] = resolvedKeyed is null && parameter.HasDefaultValue ? parameter.DefaultValue : resolvedKeyed;
+            }
+            else if (parameter.HasDefaultValue)
+            {
+                args[i] = provider.GetService(parameter.ParameterType) ?? parameter.DefaultValue;
+            }
+            else
+            {
+                args[i] = provider.GetRequiredService(parameter.ParameterType);
+            }
+        }
+
+        return constructor.Invoke(args);
+    }
+
+    private static HashSet<ParameterIdentity> BuildParameterSet(ParameterInfo[] parameters)
+    {
+        var set = new HashSet<ParameterIdentity>();
+        foreach (var parameter in parameters)
+        {
+            var keyed = parameter.GetCustomAttribute<FromKeyedServicesAttribute>(inherit: false);
+            set.Add(new ParameterIdentity(parameter.ParameterType, keyed is not null, keyed?.Key));
+        }
+
+        return set;
+    }
+
+    private readonly record struct ParameterIdentity(Type Type, bool IsKeyed, object? Key);
+}
+
+/// <summary>
+/// Per-container dispatch cache owner. Claims the <see cref="MediatorConfiguration"/>'s own caches
+/// for the first <see cref="IServiceProvider"/> built from an <see cref="IServiceCollection"/>, and
+/// isolates subsequent providers built from the same or cloned descriptor list so probe states from
+/// one container never leak into another.
+/// </summary>
+[SuppressMessage("Performance", "CA1812", Justification = "Activated by Microsoft.Extensions.DependencyInjection.")]
+internal sealed class MediatorRuntimeCache
+{
+    public MediatorRuntimeCache(MediatorConfiguration? configuration = null)
+    {
+        if (configuration is null)
+        {
+            RequestHandlerWrappers = new WrapperCache<(Type Request, Type Response)>();
+            StreamRequestHandlerWrappers = new WrapperCache<(Type Request, Type Response)>();
+            NotificationHandlerWrappers = new WrapperCache<Type>();
+            return;
+        }
+
+        EffectiveConfiguration = configuration.TryClaimPrimaryContainer(this)
+            ? configuration
+            : configuration.CreateContainerIsolatedCopy();
+        RequestHandlerWrappers = EffectiveConfiguration.RequestHandlerWrappers;
+        StreamRequestHandlerWrappers = EffectiveConfiguration.StreamRequestHandlerWrappers;
+        NotificationHandlerWrappers = EffectiveConfiguration.NotificationHandlerWrappers;
+    }
+
+    public MediatorConfiguration? EffectiveConfiguration { get; }
+
+    public WrapperCache<(Type Request, Type Response)> RequestHandlerWrappers { get; }
+
+    public WrapperCache<(Type Request, Type Response)> StreamRequestHandlerWrappers { get; }
+
+    public WrapperCache<Type> NotificationHandlerWrappers { get; }
 }
 
 /// <summary>

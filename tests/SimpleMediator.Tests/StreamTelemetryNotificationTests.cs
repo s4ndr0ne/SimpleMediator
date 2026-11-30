@@ -343,4 +343,157 @@ public sealed class StreamTelemetryNotificationTests
         Assert.Equal("struct:hi", await mediator.Send(new StructHandlerRequest("hi")));
         Assert.Equal("dep:hi", await mediator.Send(new MultiCtorRequest("hi")));
     }
+
+    public sealed record CustomOpenEcho<T>(T Value) : IRequest<T>;
+
+    public readonly struct CustomOpenStructHandler<T> : IRequestHandler<CustomOpenEcho<T>, T>
+    {
+        public CustomOpenStructHandler() { }
+
+        public Task<T> Handle(CustomOpenEcho<T> request, CancellationToken cancellationToken)
+            => Task.FromResult(request.Value);
+    }
+
+    public sealed class CustomOpenMultiCtorHandler<T> : IRequestHandler<CustomOpenEcho<T>, T>
+    {
+        private readonly string _tag;
+
+        public CustomOpenMultiCtorHandler() => _tag = "none:";
+
+        public CustomOpenMultiCtorHandler(MultiCtorDependency dep) => _tag = dep.Prefix;
+
+        public Task<T> Handle(CustomOpenEcho<T> request, CancellationToken cancellationToken)
+            => Task.FromResult(request.Value is string s && (object)(_tag + s) is T res ? res : request.Value);
+    }
+
+    [Fact]
+    public async Task Custom_open_generic_struct_and_multi_constructor_handlers_activate_cleanly()
+    {
+        var structServices = new ServiceCollection();
+        structServices.AddSimpleMediator(options =>
+        {
+            options.ValidateOnBuild = true;
+            options.RegisterAssembly(typeof(StreamTelemetryNotificationTests).Assembly,
+                type => type == typeof(CustomOpenStructHandler<>));
+        });
+        using (var sp = structServices.BuildServiceProvider())
+        using (var scope = sp.CreateScope())
+        {
+            var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+            Assert.Equal(42, await sender.Send(new CustomOpenEcho<int>(42)));
+        }
+
+        var multiCtorServices = new ServiceCollection();
+        multiCtorServices.AddSingleton<MultiCtorDependency>();
+        multiCtorServices.AddSimpleMediator(options =>
+        {
+            options.ValidateOnBuild = true;
+            options.RegisterAssembly(typeof(StreamTelemetryNotificationTests).Assembly,
+                type => type == typeof(CustomOpenMultiCtorHandler<>));
+        });
+        using (var sp = multiCtorServices.BuildServiceProvider())
+        using (var scope = sp.CreateScope())
+        {
+            var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+            Assert.Equal("dep:ok", await sender.Send(new CustomOpenEcho<string>("ok")));
+        }
+    }
+
+    public sealed class PlusOneTelemetryPingBehavior : IPipelineBehavior<StructHandlerRequest, string>
+    {
+        public async Task<string> Handle(StructHandlerRequest request, RequestHandlerDelegate<string> next, CancellationToken cancellationToken)
+            => await next(cancellationToken) + "!";
+    }
+
+    [Fact]
+    public async Task Multiple_providers_built_from_cloned_descriptors_keep_isolated_wrapper_probe_states()
+    {
+        var services = new ServiceCollection();
+        services.AddTransient(typeof(IRequestHandler<StructHandlerRequest, string>), typeof(StructRequestHandler));
+        services.AddSimpleMediator();
+
+        using (var providerA = services.BuildServiceProvider())
+        using (var scopeA = providerA.CreateScope())
+        {
+            Assert.Equal("struct:a", await scopeA.ServiceProvider.GetRequiredService<ISender>().Send(new StructHandlerRequest("a")));
+        }
+
+        IServiceCollection cloned = new ServiceCollection();
+        foreach (var descriptor in services)
+        {
+            cloned.Add(descriptor);
+        }
+
+        cloned.AddTransient<IPipelineBehavior<StructHandlerRequest, string>, PlusOneTelemetryPingBehavior>();
+
+        using (var providerB = cloned.BuildServiceProvider())
+        using (var scopeB = providerB.CreateScope())
+        {
+            Assert.Equal("struct:a!", await scopeB.ServiceProvider.GetRequiredService<ISender>().Send(new StructHandlerRequest("a")));
+        }
+    }
+
+    public sealed class TokenObservingStreamBehavior : IStreamPipelineBehavior<CountStreamRequest, int>
+    {
+        public bool ObservedCanBeCanceled { get; private set; }
+
+        public async IAsyncEnumerable<int> Handle(
+            CountStreamRequest request,
+            StreamHandlerDelegate<int> next,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            ObservedCanBeCanceled = cancellationToken.CanBeCanceled;
+            await foreach (var item in next().WithCancellation(cancellationToken).ConfigureAwait(false))
+            {
+                yield return item;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task CreateStream_propagates_WithCancellation_token_to_behaviors_and_emits_telemetry()
+    {
+        var stoppedStreams = new List<(string Name, ActivityStatusCode Status)>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == SimpleMediatorDiagnostics.ActivitySourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                lock (stoppedStreams)
+                {
+                    stoppedStreams.Add((activity.OperationName, activity.Status));
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        var behavior = new TokenObservingStreamBehavior();
+        var services = new ServiceCollection();
+        services.AddSingleton<IStreamPipelineBehavior<CountStreamRequest, int>>(behavior);
+        services.AddSimpleMediator(options =>
+        {
+            options.EnableTelemetry = true;
+            options.RegisterAssembly(typeof(StreamTelemetryNotificationTests).Assembly,
+                type => type == typeof(CountStreamHandler));
+        });
+
+        using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
+        using var cts = new CancellationTokenSource();
+        var results = new List<int>();
+        await foreach (var item in sender.CreateStream(new CountStreamRequest(2)).WithCancellation(cts.Token))
+        {
+            results.Add(item);
+        }
+
+        Assert.Equal([1, 2], results);
+        Assert.True(behavior.ObservedCanBeCanceled);
+        lock (stoppedStreams)
+        {
+            Assert.Contains((nameof(CountStreamRequest), ActivityStatusCode.Ok), stoppedStreams);
+        }
+    }
 }

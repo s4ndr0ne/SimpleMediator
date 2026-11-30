@@ -78,20 +78,28 @@ public class Mediator : IMediator
 #endif
 
         // Without AddSimpleMediator there is no configuration singleton to share the caches through,
-        // so a directly constructed mediator keeps its own.
-        _requestHandlerWrappers = configuration?.RequestHandlerWrappers
+        // so a directly constructed mediator keeps its own. When AddSimpleMediator registered
+        // MediatorRuntimeCache, each built ServiceProvider owns an isolated cache instance even if
+        // multiple providers were built from the same IServiceCollection.
+        var runtimeCache = serviceProvider.GetService<MediatorRuntimeCache>();
+        var effectiveConfiguration = runtimeCache?.EffectiveConfiguration ?? configuration;
+
+        _requestHandlerWrappers = runtimeCache?.RequestHandlerWrappers
+            ?? effectiveConfiguration?.RequestHandlerWrappers
             ?? new WrapperCache<(Type Request, Type Response)>();
-        _streamRequestHandlerWrappers = configuration?.StreamRequestHandlerWrappers
+        _streamRequestHandlerWrappers = runtimeCache?.StreamRequestHandlerWrappers
+            ?? effectiveConfiguration?.StreamRequestHandlerWrappers
             ?? new WrapperCache<(Type Request, Type Response)>();
-        _notificationHandlerWrappers = configuration?.NotificationHandlerWrappers
+        _notificationHandlerWrappers = runtimeCache?.NotificationHandlerWrappers
+            ?? effectiveConfiguration?.NotificationHandlerWrappers
             ?? new WrapperCache<Type>();
 
         // The configuration decides how a missing wrapper is built: from the source-generated table
         // (trim/AOT-safe), or through reflection for the reflection-based registration. Only a provider
         // without any SimpleMediator registration has no configuration; it uses reflection on JIT runtimes.
-        _requestWrapperFactory = configuration?.RequestWrapperFactory ?? ReflectionWrapperFactory.Request;
-        _streamRequestWrapperFactory = configuration?.StreamRequestWrapperFactory ?? ReflectionWrapperFactory.StreamRequest;
-        _notificationWrapperFactory = configuration?.NotificationWrapperFactory ?? ReflectionWrapperFactory.Notification;
+        _requestWrapperFactory = effectiveConfiguration?.RequestWrapperFactory ?? ReflectionWrapperFactory.Request;
+        _streamRequestWrapperFactory = effectiveConfiguration?.StreamRequestWrapperFactory ?? ReflectionWrapperFactory.StreamRequest;
+        _notificationWrapperFactory = effectiveConfiguration?.NotificationWrapperFactory ?? ReflectionWrapperFactory.Notification;
     }
 
     // Send/Publish are deliberately not async pass-throughs: awaiting a nested call here, or

@@ -47,7 +47,7 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
             .Select(static (headers, _) => new EquatableArray<string>(headers));
 
         var compilationMetadata = context.CompilationProvider
-            .Select(static (compilation, _) => GetCompilationMetadataSignature(compilation));
+            .Select(static (compilation, cancellationToken) => GetCompilationMetadataSignature(compilation, cancellationToken));
 
         var fingerprint = declarationHeaders
             .Combine(invocationSignatures)
@@ -62,9 +62,31 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
             .Select(static (source, cancellationToken) => BuildModel(source.Compilation, source.Invocations, cancellationToken))
             .WithTrackingName(BuildModelStepName);
 
+        var generatedSourceProvider = modelProvider
+            .Select(static (result, _) => result.Failure is null && result.Model is { } model
+                ? Emitter.EmitRegistrations(model)
+                : null);
+
         context.RegisterSourceOutput(
-            modelProvider,
-            static (output, result) => EmitOutput(output, result));
+            generatedSourceProvider,
+            static (output, source) =>
+            {
+                if (source is not null)
+                {
+                    output.AddSource(RegistrationsHintName, SourceText.From(source, Encoding.UTF8));
+                }
+            });
+
+        var diagnosticsProvider = modelProvider
+            .SelectMany(static (result, _) =>
+                result.Failure is not null || result.Model is { UsesGeneratedEntryPoint: true, Diagnostics.Count: > 0 }
+                    ? ImmutableArray.Create(result)
+                    : ImmutableArray<(RegistrationModel? Model, ReportedDiagnostic? Failure)>.Empty)
+            .Combine(context.CompilationProvider.Combine(invocations));
+
+        context.RegisterSourceOutput(
+            diagnosticsProvider,
+            static (output, pair) => EmitDiagnostics(output, pair.Left, pair.Right.Left, pair.Right.Right));
     }
 
     private static bool IsRelevantDeclarationSyntax(SyntaxNode node)
@@ -186,12 +208,13 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
         return new InvocationSignature(methodDisplay, argumentTypes, invocation.ArgumentList.ToString());
     }
 
-    private static string GetCompilationMetadataSignature(Compilation compilation)
+    private static string GetCompilationMetadataSignature(Compilation compilation, CancellationToken cancellationToken)
     {
         var sb = new StringBuilder(128);
         sb.Append(compilation.AssemblyName).Append('|').Append(compilation.Options.OutputKind);
         foreach (var reference in compilation.References)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             sb.Append('|').Append(reference.Display);
             if (compilation.GetAssemblyOrModuleSymbol(reference) is IAssemblySymbol assemblySymbol)
             {
@@ -202,20 +225,86 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
             {
                 foreach (var syntaxTree in compilationReference.Compilation.SyntaxTrees)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     sb.Append('#').Append(syntaxTree.FilePath);
-                    var root = syntaxTree.GetRoot();
-                    foreach (var node in root.DescendantNodes())
-                    {
-                        if (IsRelevantDeclarationSyntax(node))
-                        {
-                            sb.Append(';').Append(GetDeclarationHeader(node));
-                        }
-                    }
+                    var root = syntaxTree.GetRoot(cancellationToken);
+                    AppendRelevantDeclarationHeaders(root, sb, cancellationToken);
                 }
             }
         }
 
         return sb.ToString();
+    }
+
+    // Walks only structural containers (compilation unit -> namespaces -> type declarations)
+    // instead of DescendantNodes() so method/property bodies in referenced projects are never visited.
+    private static void AppendRelevantDeclarationHeaders(SyntaxNode node, StringBuilder sb, CancellationToken cancellationToken)
+    {
+        switch (node)
+        {
+            case CompilationUnitSyntax unit:
+                foreach (var externAlias in unit.Externs)
+                {
+                    sb.Append(';').Append(GetDeclarationHeader(externAlias));
+                }
+
+                foreach (var usingDirective in unit.Usings)
+                {
+                    sb.Append(';').Append(GetDeclarationHeader(usingDirective));
+                }
+
+                foreach (var attributeList in unit.AttributeLists)
+                {
+                    if (IsRelevantDeclarationSyntax(attributeList))
+                    {
+                        sb.Append(';').Append(GetDeclarationHeader(attributeList));
+                    }
+                }
+
+                foreach (var member in unit.Members)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    AppendRelevantDeclarationHeaders(member, sb, cancellationToken);
+                }
+
+                break;
+
+            case BaseNamespaceDeclarationSyntax ns:
+                sb.Append(';').Append(GetDeclarationHeader(ns));
+                foreach (var externAlias in ns.Externs)
+                {
+                    sb.Append(';').Append(GetDeclarationHeader(externAlias));
+                }
+
+                foreach (var usingDirective in ns.Usings)
+                {
+                    sb.Append(';').Append(GetDeclarationHeader(usingDirective));
+                }
+
+                foreach (var member in ns.Members)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    AppendRelevantDeclarationHeaders(member, sb, cancellationToken);
+                }
+
+                break;
+
+            case TypeDeclarationSyntax typeDeclaration:
+                sb.Append(';').Append(GetDeclarationHeader(typeDeclaration));
+                foreach (var member in typeDeclaration.Members)
+                {
+                    if (member is BaseTypeDeclarationSyntax)
+                    {
+                        AppendRelevantDeclarationHeaders(member, sb, cancellationToken);
+                    }
+                }
+
+                break;
+
+            case BaseTypeDeclarationSyntax otherType:
+                sb.Append(';').Append(GetDeclarationHeader(otherType));
+                break;
+        }
     }
 
     private static bool IsCandidate(InvocationExpressionSyntax invocation)
@@ -231,7 +320,7 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
             _ => null,
         };
 
-    private static (RegistrationModel? Model, Diagnostic? Failure) BuildModel(
+    private static (RegistrationModel? Model, ReportedDiagnostic? Failure) BuildModel(
         Compilation compilation,
         ImmutableArray<InvocationExpressionSyntax> invocations,
         CancellationToken cancellationToken)
@@ -254,7 +343,8 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
         }
         catch (Exception exception)
         {
-            var failure = Diagnostic.Create(
+            var failure = ReportedDiagnostic.Create(
+                compilation: null,
                 Diagnostics.GeneratorFailure,
                 Location.None,
                 exception.GetType().Name + ": " + exception.Message);
@@ -263,28 +353,32 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
 #pragma warning restore CA1031
     }
 
-    private static void EmitOutput(
+    private static void EmitDiagnostics(
         SourceProductionContext output,
-        (RegistrationModel? Model, Diagnostic? Failure) result)
+        (RegistrationModel? Model, ReportedDiagnostic? Failure) cachedResult,
+        Compilation currentCompilation,
+        ImmutableArray<InvocationExpressionSyntax> currentInvocations)
     {
-        if (result.Failure is not null)
+        if (cachedResult.Failure is { } failure)
         {
-            output.ReportDiagnostic(result.Failure);
+            output.ReportDiagnostic(failure.ToDiagnostic(currentCompilation));
             return;
         }
 
-        if (result.Model is not { } model)
+        // Recompute on currentCompilation when diagnostics are active so source spans always match
+        // the latest SyntaxTree edits (preserving #pragma warning suppressions and exact line numbers).
+        var fresh = BuildModel(currentCompilation, currentInvocations, output.CancellationToken);
+        if (fresh.Failure is { } freshFailure)
         {
+            output.ReportDiagnostic(freshFailure.ToDiagnostic(currentCompilation));
             return;
         }
 
-        output.AddSource(RegistrationsHintName, SourceText.From(Emitter.EmitRegistrations(model), Encoding.UTF8));
-
-        if (model.UsesGeneratedEntryPoint)
+        if (fresh.Model is { UsesGeneratedEntryPoint: true } model)
         {
             foreach (var diagnostic in model.Diagnostics)
             {
-                output.ReportDiagnostic(diagnostic);
+                output.ReportDiagnostic(diagnostic.ToDiagnostic(currentCompilation));
             }
         }
     }

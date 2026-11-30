@@ -65,7 +65,11 @@ SimpleMediator.Outbox.OutboxOptions.MaxDegreeOfParallelism.set -> void
 SimpleMediator.Outbox.OutboxOptions.OutboxOptions() -> void
 SimpleMediator.Outbox.OutboxOptions.PollingInterval.get -> System.TimeSpan
 SimpleMediator.Outbox.OutboxOptions.PollingInterval.set -> void
+SimpleMediator.Outbox.OutboxOptions.PulseOnEnqueue.get -> bool
+SimpleMediator.Outbox.OutboxOptions.PulseOnEnqueue.set -> void
 SimpleMediator.Outbox.OutboxOptions.RetryDelay.get -> System.TimeSpan
 SimpleMediator.Outbox.OutboxOptions.RetryDelay.set -> void
+SimpleMediator.Outbox.OutboxOptions.RetryDelayProvider.get -> System.Func<SimpleMediator.Outbox.OutboxLease!, System.Exception!, System.TimeSpan>?
+SimpleMediator.Outbox.OutboxOptions.RetryDelayProvider.set -> void
 SimpleMediator.Outbox.OutboxServiceCollectionExtensions
 static SimpleMediator.Outbox.OutboxServiceCollectionExtensions.AddSimpleMediatorOutbox(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<SimpleMediator.Outbox.OutboxOptions!>? configure = null) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!

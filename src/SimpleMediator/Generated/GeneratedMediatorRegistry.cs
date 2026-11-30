@@ -84,10 +84,14 @@ public sealed class GeneratedMediatorRegistry
     /// <param name="declaredType">The type as declared in its assembly (the generic definition for a handler closed at compile time), which is what assembly filters observe.</param>
     public void AddHandler<TService, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TImplementation>(Type declaredType)
         where TService : class
-        where TImplementation : class, TService
+        where TImplementation : TService
     {
         Infrastructure.ThrowHelper.ThrowIfNull(declaredType);
-        Handlers.Add((declaredType, DescriptorFactory<TService, TImplementation>.Create));
+        var entry = (declaredType, DescriptorFactory<TService, TImplementation>.Create);
+        if (!Handlers.Contains(entry))
+        {
+            Handlers.Add(entry);
+        }
     }
 
     /// <summary>
@@ -100,7 +104,7 @@ public sealed class GeneratedMediatorRegistry
     /// <param name="behaviorType">The behavior type as passed to <c>AddBehavior</c> (open generic definition or closed type).</param>
     public void AddBehavior<TService, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TImplementation>(Type behaviorType)
         where TService : class
-        where TImplementation : class, TService
+        where TImplementation : TService
     {
         Infrastructure.ThrowHelper.ThrowIfNull(behaviorType);
 
@@ -110,11 +114,15 @@ public sealed class GeneratedMediatorRegistry
             Behaviors.Add(behaviorType, descriptors);
         }
 
-        descriptors.Add(DescriptorFactory<TService, TImplementation>.Create);
+        var factory = DescriptorFactory<TService, TImplementation>.Create;
+        if (!descriptors.Contains(factory))
+        {
+            descriptors.Add(factory);
+        }
     }
 
     private static class DescriptorFactory<TService, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TImplementation>
-        where TImplementation : class, TService
+        where TImplementation : TService
     {
         internal static readonly Func<ServiceLifetime, ServiceDescriptor> Create =
             static lifetime => new ServiceDescriptor(typeof(TService), typeof(TImplementation), lifetime);

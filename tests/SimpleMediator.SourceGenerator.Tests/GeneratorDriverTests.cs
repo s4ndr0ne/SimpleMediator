@@ -718,4 +718,131 @@ public sealed class GeneratorDriverTests
             result.Registrations,
             StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Incremental_edit_in_file_with_diagnostics_does_not_crash_with_CS8785()
+    {
+        var parseOptions = new CSharpParseOptions(LanguageVersion.Latest);
+        const string V1 = Usings + Composition + """
+            public class Outer
+            {
+                private sealed class SecretReq : IRequest<int> { }
+                private sealed class SecretHandler : IRequestHandler<SecretReq, int>
+                {
+                    public Task<int> Handle(SecretReq request, CancellationToken ct) => Task.FromResult(1);
+                }
+            }
+            """;
+
+        var tree1 = CSharpSyntaxTree.ParseText(V1, parseOptions, path: "Program.cs");
+        var compilation1 = CSharpCompilation.Create(
+            "IncrementalDiagInput",
+            [tree1],
+            References.Value,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            [new SimpleMediatorGenerator().AsSourceGenerator()],
+            parseOptions: parseOptions);
+
+        driver = driver.RunGeneratorsAndUpdateCompilation(compilation1, out _, out var diags1);
+        Assert.Contains(diags1, d => d.Id == "SMG002");
+
+        var v2 = V1.Replace("=> Task.FromResult(1);", "{\nvar x = 1;\nreturn Task.FromResult(x);\n}", StringComparison.Ordinal);
+        var tree2 = CSharpSyntaxTree.ParseText(v2, parseOptions, path: "Program.cs");
+        var compilation2 = compilation1.ReplaceSyntaxTree(tree1, tree2);
+
+        driver = driver.RunGeneratorsAndUpdateCompilation(compilation2, out var output2, out var diags2);
+        Assert.DoesNotContain(diags2, d => d.Id == "CS8785");
+        Assert.Contains(diags2, d => d.Id == "SMG002");
+        Assert.Empty(output2.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+    }
+
+    [Fact]
+    public void Module_open_generic_handlers_close_over_host_requests_and_struct_handlers_are_registered()
+    {
+        var parseOptions = new CSharpParseOptions(LanguageVersion.Latest);
+        var moduleSource = Usings + """
+            [assembly: GenerateSimpleMediatorModule("Shared")]
+            namespace SharedModule
+            {
+                public sealed class Echo<T> : IRequest<T>
+                {
+                    public Echo(T value) => Value = value;
+                    public T Value { get; }
+                }
+
+                public sealed class EchoHandler<T> : IRequestHandler<Echo<T>, T>
+                {
+                    public Task<T> Handle(Echo<T> request, CancellationToken ct) => Task.FromResult(request.Value);
+                }
+            }
+            """;
+
+        var moduleCompilation = CSharpCompilation.Create(
+            "SharedModuleAssembly",
+            [CSharpSyntaxTree.ParseText(moduleSource, parseOptions)],
+            References.Value,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+        GeneratorDriver moduleDriver = CSharpGeneratorDriver.Create(
+            [new SimpleMediatorGenerator().AsSourceGenerator()],
+            parseOptions: parseOptions);
+        _ = moduleDriver.RunGeneratorsAndUpdateCompilation(moduleCompilation, out var updatedModule, out var moduleDiags);
+        Assert.Empty(moduleDiags);
+
+        using var peStream = new MemoryStream();
+        Assert.True(updatedModule.Emit(peStream).Success);
+        peStream.Position = 0;
+        var moduleRef = MetadataReference.CreateFromStream(peStream);
+
+        var hostSource = Usings + """
+            namespace HostApp
+            {
+                public sealed class HostDto { }
+                public sealed class StructPing : IRequest<int> { }
+                public readonly struct StructPingHandler : IRequestHandler<StructPing, int>
+                {
+                    public StructPingHandler() { }
+                    public Task<int> Handle(StructPing request, CancellationToken ct) => Task.FromResult(7);
+                }
+
+                public static class HostBoot
+                {
+                    public static async Task Run(IServiceCollection services, ISender sender)
+                    {
+                        services.AddSimpleMediatorGenerated(o =>
+                        {
+                            o.RegisterAssembly(typeof(HostBoot).Assembly);
+                            o.RegisterAssembly(typeof(SharedModule.Echo<>).Assembly);
+                        });
+                        _ = await sender.Send(new SharedModule.Echo<HostDto>(new HostDto()));
+                        _ = await sender.Send(new StructPing());
+                    }
+                }
+            }
+            """;
+
+        var hostCompilation = CSharpCompilation.Create(
+            "HostAppAssembly",
+            [CSharpSyntaxTree.ParseText(hostSource, parseOptions)],
+            References.Value.Add(moduleRef),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+        GeneratorDriver hostDriver = CSharpGeneratorDriver.Create(
+            [new SimpleMediatorGenerator().AsSourceGenerator()],
+            parseOptions: parseOptions);
+        hostDriver = hostDriver.RunGeneratorsAndUpdateCompilation(hostCompilation, out var updatedHost, out var hostDiags);
+
+        Assert.Empty(hostDiags);
+        Assert.Empty(updatedHost.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+
+        var hostRegistrations = hostDriver.GetRunResult().Results
+            .SelectMany(r => r.GeneratedSources)
+            .First(g => g.HintName == SimpleMediatorGenerator.RegistrationsHintName)
+            .SourceText.ToString();
+
+        Assert.Contains("SharedModule.EchoHandler<global::HostApp.HostDto>", hostRegistrations, StringComparison.Ordinal);
+        Assert.Contains("HostApp.StructPingHandler", hostRegistrations, StringComparison.Ordinal);
+    }
 }

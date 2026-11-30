@@ -54,6 +54,7 @@ internal static class MediatorRegistrationValidator
         ValidateRegistrationShape(services);
         ValidateScannedOpenGenericHandlerConflicts(services, requestHandlerGroups, streamRequestHandlerGroups);
         ValidateNativeOpenGenericHandlers(services, requestHandlerGroups, streamRequestHandlerGroups);
+        ValidateOpenGenericHandlerOverlaps(services);
     }
 
     [RequiresUnreferencedCode(ServiceCollectionExtensions.ReflectionMessage)]
@@ -160,7 +161,7 @@ internal static class MediatorRegistrationValidator
         IEnumerable<ServiceDescriptor> relevant = isEnumerable ? descriptors : [descriptors[descriptors.Count - 1]];
         if (serviceType.ContainsGenericParameters && serviceType.IsGenericType)
         {
-            var closedOverrides = FindClosedGenericOverrides(services, serviceType.GetGenericTypeDefinition(), isKeyed, serviceKey);
+            var closedOverrides = FindClosedGenericOverrides(services, serviceType, isKeyed, serviceKey);
             if (closedOverrides.Count > 0)
             {
                 relevant = relevant.Concat(closedOverrides);
@@ -222,13 +223,15 @@ internal static class MediatorRegistrationValidator
     }
 
     private static List<ServiceDescriptor> FindClosedGenericOverrides(
-        IServiceCollection services, Type openGenericDefinition, bool isKeyed, object? serviceKey)
+        IServiceCollection services, Type openServicePattern, bool isKeyed, object? serviceKey)
     {
+        var openGenericDefinition = openServicePattern.GetGenericTypeDefinition();
         return services.Where(descriptor => descriptor.IsKeyedService == isKeyed &&
             (!isKeyed || Equals(descriptor.ServiceKey, serviceKey)) &&
             descriptor.ServiceType.IsGenericType &&
             !descriptor.ServiceType.IsGenericTypeDefinition &&
-            descriptor.ServiceType.GetGenericTypeDefinition() == openGenericDefinition).ToList();
+            descriptor.ServiceType.GetGenericTypeDefinition() == openGenericDefinition &&
+            OpenGenericMatcher.CanUnify(openServicePattern, descriptor.ServiceType)).ToList();
     }
 
     private static InvalidOperationException UnknowableDependency(Type handlerType, Type dependencyType)
@@ -358,6 +361,194 @@ internal static class MediatorRegistrationValidator
                     $"'{matchingOpenHandler.ImplementationType!.FullName}'. A stream request can only have one handler.");
             }
         }
+    }
+
+    [RequiresUnreferencedCode(ServiceCollectionExtensions.ReflectionMessage)]
+    private static void ValidateOpenGenericHandlerOverlaps(IServiceCollection services)
+    {
+        var nativeRequestHandlers = services
+            .Where(descriptor => !descriptor.IsKeyedService &&
+                                 (descriptor.ServiceType == typeof(IRequestHandler<,>) ||
+                                  descriptor.ServiceType == typeof(IValueTaskRequestHandler<,>)) &&
+                                 descriptor.ImplementationType is { IsGenericTypeDefinition: true })
+            .Select(descriptor => descriptor.ImplementationType!)
+            .ToList();
+
+        var nativeStreamHandlers = services
+            .Where(descriptor => !descriptor.IsKeyedService &&
+                                 descriptor.ServiceType == typeof(IStreamRequestHandler<,>) &&
+                                 descriptor.ImplementationType is { IsGenericTypeDefinition: true })
+            .Select(descriptor => descriptor.ImplementationType!)
+            .ToList();
+
+        var customHandlers = GetConfiguration(services)?.CustomOpenGenericRequestHandlers ?? Array.Empty<OpenGenericHandlerRegistration>();
+        var customRequestHandlers = new List<(Type Handler, string CanonicalPattern, bool HasConstraints)>();
+        var customStreamHandlers = new List<(Type Handler, string CanonicalPattern, bool HasConstraints)>();
+
+        foreach (var registration in DistinctByImplementationType(customHandlers))
+        {
+            var openHandler = registration.ImplementationType;
+            var hasConstraints = HasNonTrivialTypeParameterConstraints(openHandler);
+            var perHandlerRequestPatterns = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var iface in openHandler.GetInterfaces())
+            {
+                if (!iface.IsGenericType)
+                {
+                    continue;
+                }
+
+                var def = iface.GetGenericTypeDefinition();
+                if (def == typeof(IRequestHandler<,>) || def == typeof(IValueTaskRequestHandler<,>))
+                {
+                    var canonical = CanonicalizeInterfacePattern(openHandler, iface);
+                    if (!perHandlerRequestPatterns.Add(canonical))
+                    {
+                        throw new Core.RequestHandlerResolutionException(
+                            $"Open-generic request handler '{openHandler.FullName}' implements multiple request-handler interfaces for the same request pattern. A request can only have one handler.");
+                    }
+
+                    customRequestHandlers.Add((openHandler, canonical, hasConstraints));
+                }
+                else if (def == typeof(IStreamRequestHandler<,>))
+                {
+                    customStreamHandlers.Add((openHandler, CanonicalizeInterfacePattern(openHandler, iface), hasConstraints));
+                }
+            }
+        }
+
+        ValidateNativeAndCustomGroupOverlaps(nativeRequestHandlers, customRequestHandlers, typeof(IRequest<>), isStream: false);
+        ValidateNativeAndCustomGroupOverlaps(nativeStreamHandlers, customStreamHandlers, typeof(IStreamRequest<>), isStream: true);
+    }
+
+    private static void ValidateNativeAndCustomGroupOverlaps(
+        List<Type> nativeHandlers,
+        List<(Type Handler, string CanonicalPattern, bool HasConstraints)> customHandlers,
+        Type baseRequestInterfaceDefinition,
+        bool isStream)
+    {
+        var kindLabel = isStream ? "stream request" : "request";
+
+        // Duplicate registration of the same native open-generic handler implementation (for example
+        // registered twice or registered for both IRequestHandler<,> and IValueTaskRequestHandler<,>).
+        var seenNative = new HashSet<Type>();
+        foreach (var nativeHandler in nativeHandlers)
+        {
+            if (!seenNative.Add(nativeHandler))
+            {
+                throw new Core.RequestHandlerResolutionException(
+                    $"Open-generic {kindLabel} handler '{nativeHandler.FullName}' is registered more than once. A {kindLabel} can only have one handler.");
+            }
+        }
+
+        var unconstrainedNative = nativeHandlers.FirstOrDefault(handler =>
+            IsUnconstrainedNativeOpenGenericHandler(handler, baseRequestInterfaceDefinition));
+        if (unconstrainedNative is not null && (nativeHandlers.Count > 1 || customHandlers.Count > 0))
+        {
+            var conflicting = nativeHandlers.FirstOrDefault(h => h != unconstrainedNative)
+                              ?? customHandlers[0].Handler;
+            throw new Core.RequestHandlerResolutionException(
+                $"Unconstrained open-generic {kindLabel} handler '{unconstrainedNative.FullName}' conflicts with open-generic handler '{conflicting.FullName}'. A {kindLabel} can only have one handler.");
+        }
+
+        for (var i = 0; i < customHandlers.Count; i++)
+        {
+            for (var j = i + 1; j < customHandlers.Count; j++)
+            {
+                if (string.Equals(customHandlers[i].CanonicalPattern, customHandlers[j].CanonicalPattern, StringComparison.Ordinal) &&
+                    (!customHandlers[i].HasConstraints || !customHandlers[j].HasConstraints))
+                {
+                    throw new Core.RequestHandlerResolutionException(
+                        $"Open-generic {kindLabel} handlers '{customHandlers[i].Handler.FullName}' and '{customHandlers[j].Handler.FullName}' match the same {kindLabel} pattern. A {kindLabel} can only have one handler.");
+                }
+            }
+        }
+    }
+
+    private static bool IsUnconstrainedNativeOpenGenericHandler(Type openHandler, Type baseRequestInterfaceDefinition)
+    {
+        var typeParams = openHandler.GetGenericArguments();
+        if (typeParams.Length != 2)
+        {
+            return false;
+        }
+
+        var tRequest = typeParams[0];
+        var tResponse = typeParams[1];
+        const GenericParameterAttributes SpecialMask = GenericParameterAttributes.SpecialConstraintMask;
+        if ((tRequest.GenericParameterAttributes & SpecialMask) != GenericParameterAttributes.None ||
+            (tResponse.GenericParameterAttributes & SpecialMask) != GenericParameterAttributes.None ||
+            tResponse.GetGenericParameterConstraints().Length != 0)
+        {
+            return false;
+        }
+
+        foreach (var constraint in tRequest.GetGenericParameterConstraints())
+        {
+            if (constraint == typeof(object))
+            {
+                continue;
+            }
+
+            if (constraint.IsGenericType &&
+                constraint.GetGenericTypeDefinition() == baseRequestInterfaceDefinition &&
+                constraint.GetGenericArguments()[0] == tResponse)
+            {
+                continue;
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool HasNonTrivialTypeParameterConstraints(Type openHandler)
+    {
+        foreach (var param in openHandler.GetGenericArguments())
+        {
+            if ((param.GenericParameterAttributes & GenericParameterAttributes.SpecialConstraintMask) != GenericParameterAttributes.None)
+            {
+                return true;
+            }
+
+            if (param.GetGenericParameterConstraints().Any(static c => c != typeof(object)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string CanonicalizeInterfacePattern(Type openHandler, Type implementedInterface)
+    {
+        var parameters = openHandler.GetGenericArguments();
+        var args = implementedInterface.GetGenericArguments();
+        return CanonicalizePatternType(args[0], parameters) + "|" + CanonicalizePatternType(args[1], parameters);
+    }
+
+    private static string CanonicalizePatternType(Type pattern, Type[] handlerTypeParams)
+    {
+        if (pattern.IsGenericParameter)
+        {
+            var index = Array.IndexOf(handlerTypeParams, pattern);
+            return index >= 0 ? "$" + index : pattern.Name;
+        }
+
+        if (pattern.IsArray)
+        {
+            return CanonicalizePatternType(pattern.GetElementType()!, handlerTypeParams) + "[" + pattern.GetArrayRank() + "]";
+        }
+
+        if (pattern.IsGenericType)
+        {
+            var def = pattern.GetGenericTypeDefinition();
+            var renderedArgs = string.Join(",", pattern.GetGenericArguments().Select(arg => CanonicalizePatternType(arg, handlerTypeParams)));
+            return (def.FullName ?? def.Name) + "<" + renderedArgs + ">";
+        }
+
+        return pattern.FullName ?? pattern.Name;
     }
 
     [RequiresUnreferencedCode(ServiceCollectionExtensions.ReflectionMessage)]

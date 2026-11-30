@@ -20,6 +20,20 @@ public sealed class OutboxOptions
     public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
+    /// Optional callback that computes the delay before retrying a failed message (for example,
+    /// exponential backoff with jitter). When <see langword="null"/>, <see cref="RetryDelay"/> is used.
+    /// </summary>
+    public Func<OutboxLease, Exception, TimeSpan>? RetryDelayProvider { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/> (the default), <see cref="IOutboxPublisher.EnqueueAsync{TNotification}"/>
+    /// pulses <see cref="IOutboxSignal"/> immediately after <see cref="IOutboxStore.EnqueueAsync"/> completes.
+    /// Set to <see langword="false"/> when <c>EnqueueAsync</c> runs inside an uncommitted database transaction
+    /// and pulse <see cref="IOutboxSignal"/> after committing the transaction instead.
+    /// </summary>
+    public bool PulseOnEnqueue { get; set; } = true;
+
+    /// <summary>
     /// When <see langword="false"/> (the default), the worker claims one message immediately before dispatching it,
     /// up to <see cref="BatchSize"/> per cycle. When <see langword="true"/>, the worker claims up to <see cref="BatchSize"/>
     /// messages in a single store call per cycle to minimize database round-trips.

@@ -318,6 +318,87 @@ public sealed class ValueTaskRegressionTests
         Assert.Throws<RequestHandlerResolutionException>(() => services.ValidateSimpleMediator());
     }
 
+    public sealed class StatefulStreamEchoHandler<T> : IStreamRequestHandler<StreamEchoRequest<T>, T>, IDisposable
+    {
+        public static int CreatedCount;
+        public static int DisposedCount;
+        private int _disposed;
+
+        public StatefulStreamEchoHandler() => Interlocked.Increment(ref CreatedCount);
+
+        public async IAsyncEnumerable<T> Handle(
+            StreamEchoRequest<T> request,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            await Task.Yield();
+            yield return request.Value;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                throw new InvalidOperationException("Double dispose detected.");
+            }
+
+            Interlocked.Increment(ref DisposedCount);
+        }
+    }
+
+    [Fact]
+    public async Task Transient_custom_open_generic_stream_handler_does_not_leak_when_unenumerated_and_supports_reenumeration()
+    {
+        Interlocked.Exchange(ref StatefulStreamEchoHandler<int>.CreatedCount, 0);
+        Interlocked.Exchange(ref StatefulStreamEchoHandler<int>.DisposedCount, 0);
+
+        var services = new ServiceCollection();
+        services.AddSimpleMediator(options =>
+        {
+            options.DefaultLifetime = ServiceLifetime.Transient;
+            options.RegisterAssembly(typeof(StreamEchoRequest<>).Assembly,
+                type => type == typeof(StatefulStreamEchoHandler<>));
+        });
+
+        using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
+        // Creating a stream without enumerating it must not instantiate/leak a transient handler.
+        _ = sender.CreateStream(new StreamEchoRequest<int>(1));
+        Assert.Equal(0, Volatile.Read(ref StatefulStreamEchoHandler<int>.CreatedCount));
+        Assert.Equal(0, Volatile.Read(ref StatefulStreamEchoHandler<int>.DisposedCount));
+
+        // Re-enumerating the same IAsyncEnumerable<T> creates and disposes one fresh instance per enumeration.
+        var stream = sender.CreateStream(new StreamEchoRequest<int>(9));
+        var firstPass = new List<int>();
+        await foreach (var item in stream)
+        {
+            firstPass.Add(item);
+        }
+
+        var secondPass = new List<int>();
+        await foreach (var item in stream)
+        {
+            secondPass.Add(item);
+        }
+
+        Assert.Equal([9], firstPass);
+        Assert.Equal([9], secondPass);
+        Assert.Equal(2, Volatile.Read(ref StatefulStreamEchoHandler<int>.CreatedCount));
+        Assert.Equal(2, Volatile.Read(ref StatefulStreamEchoHandler<int>.DisposedCount));
+    }
+
+    [Fact]
+    public void ValidateSimpleMediator_catches_dual_custom_open_generic_handler()
+    {
+        var services = new ServiceCollection();
+        services.AddSimpleMediator(options =>
+            options.RegisterAssembly(typeof(VtEchoRequest<>).Assembly, type => type == typeof(DualCustomOpenHandler<>)));
+
+        Assert.Throws<RequestHandlerResolutionException>(() => services.ValidateSimpleMediator());
+    }
+
     [Fact]
     public async Task OpenGenericLifetimeStore_is_single_flight_per_key_and_disposes_orphan_on_concurrent_dispose()
     {

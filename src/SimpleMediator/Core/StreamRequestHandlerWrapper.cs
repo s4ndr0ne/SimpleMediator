@@ -38,85 +38,150 @@ internal sealed class StreamRequestHandlerWrapperImpl<TRequest, TResponse> : Str
             configuration,
             ref _handlerResolutionState);
 
-        try
+        IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>> behaviorList = Array.Empty<IStreamPipelineBehavior<TRequest, TResponse>>();
+        if (_behaviorState != 1)
         {
-            IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>> behaviorList = Array.Empty<IStreamPipelineBehavior<TRequest, TResponse>>();
-            if (_behaviorState != 1)
+            var behaviors = serviceProvider.GetServices<IStreamPipelineBehavior<TRequest, TResponse>>();
+            behaviorList = behaviors as IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>>
+                           ?? behaviors.ToArray();
+            if (_behaviorState == 0)
             {
-                var behaviors = serviceProvider.GetServices<IStreamPipelineBehavior<TRequest, TResponse>>();
-                behaviorList = behaviors as IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>>
-                               ?? behaviors.ToArray();
-                if (_behaviorState == 0)
-                {
-                    _behaviorState = behaviorList.Count == 0 ? 1 : 2;
-                }
+                _behaviorState = behaviorList.Count == 0 ? 1 : 2;
             }
-
-            if (behaviorList.Count == 0 && !handlerLease.HasOwnedInstance)
-            {
-                return handlerLease.Handler.Handle(typedRequest, cancellationToken)
-                       ?? throw NullStreamException(handlerLease.Handler);
-            }
-
-            StreamHandlerDelegate<TResponse> handlerDelegate = () =>
-                handlerLease.Handler.Handle(typedRequest, cancellationToken)
-                ?? throw NullStreamException(handlerLease.Handler);
-
-            var aggregate = handlerDelegate;
-            if (behaviorList.Count > 0)
-            {
-                var order = _behaviorOrder.GetStreamOrder(behaviorList);
-                if (!handlerLease.HasOwnedInstance)
-                {
-                    var lastIndex = order.Length - 1;
-                    for (var index = 0; index < lastIndex; index++)
-                    {
-                        var behavior = behaviorList[order[index]];
-                        var next = aggregate;
-                        aggregate = () => behavior.Handle(typedRequest, next, cancellationToken)
-                                          ?? throw NullStreamException(behavior);
-                    }
-
-                    var outermost = behaviorList[order[lastIndex]];
-                    return outermost.Handle(typedRequest, aggregate, cancellationToken)
-                           ?? throw NullStreamException(outermost);
-                }
-
-                for (var index = 0; index < order.Length; index++)
-                {
-                    var behavior = behaviorList[order[index]];
-                    var next = aggregate;
-                    aggregate = () => behavior.Handle(typedRequest, next, cancellationToken)
-                                      ?? throw NullStreamException(behavior);
-                }
-            }
-
-            return IterateWithLeaseDisposal(aggregate, handlerLease, cancellationToken);
         }
-        catch
+
+#if !NETSTANDARD2_0
+        if (configuration is { EnableTelemetry: true } && SimpleMediatorDiagnostics.HasTelemetryListeners())
         {
-            handlerLease.DisposeSync();
-            throw;
+            return SimpleMediatorDiagnostics.TraceStreamAsync<TRequest, TResponse>(
+                effectiveToken => ExecuteCore(typedRequest, serviceProvider, handlerLease, behaviorList, effectiveToken),
+                cancellationToken);
         }
+#endif
+
+        // Zero-wrapper fast path when there are no behaviors, no owned transient instance, and no
+        // CreateStream token that could be overwritten by GetAsyncEnumerator(enumeratorToken).
+        if (behaviorList.Count == 0 && !handlerLease.IsDeferredTransient && !cancellationToken.CanBeCanceled)
+        {
+            return handlerLease.Handler!.Handle(typedRequest, cancellationToken)
+                   ?? throw NullStreamException(handlerLease.Handler);
+        }
+
+        return IterateStreamAsync(typedRequest, serviceProvider, handlerLease, behaviorList, cancellationToken);
     }
 
-    private static async IAsyncEnumerable<TResponse> IterateWithLeaseDisposal(
-        StreamHandlerDelegate<TResponse> pipeline,
-        StreamRequestHandlerResolver.StreamHandlerLease<TRequest, TResponse> lease,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+    private IAsyncEnumerable<TResponse> ExecuteCore(
+        TRequest typedRequest,
+        IServiceProvider serviceProvider,
+        StreamRequestHandlerResolver.StreamHandlerLease<TRequest, TResponse> handlerLease,
+        IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>> behaviorList,
+        CancellationToken effectiveToken)
     {
+        if (!handlerLease.IsDeferredTransient && behaviorList.Count == 0)
+        {
+            return handlerLease.Handler!.Handle(typedRequest, effectiveToken)
+                   ?? throw NullStreamException(handlerLease.Handler);
+        }
+
+        return IterateStreamCoreAsync(typedRequest, serviceProvider, handlerLease, behaviorList, effectiveToken);
+    }
+
+    private async IAsyncEnumerable<TResponse> IterateStreamAsync(
+        TRequest typedRequest,
+        IServiceProvider serviceProvider,
+        StreamRequestHandlerResolver.StreamHandlerLease<TRequest, TResponse> handlerLease,
+        IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>> behaviorList,
+        CancellationToken createStreamToken,
+        [EnumeratorCancellation] CancellationToken enumeratorToken = default)
+    {
+        var (effectiveToken, linkedCts) = CombineTokens(createStreamToken, enumeratorToken);
         try
         {
-            var stream = pipeline();
-            await foreach (var item in stream.WithCancellation(cancellationToken).ConfigureAwait(false))
+            var stream = ExecuteCore(typedRequest, serviceProvider, handlerLease, behaviorList, effectiveToken);
+            await foreach (var item in stream.WithCancellation(effectiveToken).ConfigureAwait(false))
             {
                 yield return item;
             }
         }
         finally
         {
-            await lease.DisposeAsync().ConfigureAwait(false);
+            linkedCts?.Dispose();
         }
+    }
+
+    private async IAsyncEnumerable<TResponse> IterateStreamCoreAsync(
+        TRequest typedRequest,
+        IServiceProvider serviceProvider,
+        StreamRequestHandlerResolver.StreamHandlerLease<TRequest, TResponse> handlerLease,
+        IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>> behaviorList,
+        [EnumeratorCancellation] CancellationToken effectiveToken)
+    {
+        object? ownedInstance = null;
+        try
+        {
+            IStreamRequestHandler<TRequest, TResponse> handler;
+            if (handlerLease.IsDeferredTransient)
+            {
+                ownedInstance = handlerLease.TransientFactory!(serviceProvider, arguments: null);
+                handler = (IStreamRequestHandler<TRequest, TResponse>)ownedInstance;
+            }
+            else
+            {
+                handler = handlerLease.Handler!;
+            }
+
+            StreamHandlerDelegate<TResponse> aggregate = () =>
+                handler.Handle(typedRequest, effectiveToken)
+                ?? throw NullStreamException(handler);
+
+            if (behaviorList.Count > 0)
+            {
+                var order = _behaviorOrder.GetStreamOrder(behaviorList);
+                for (var index = 0; index < order.Length; index++)
+                {
+                    var behavior = behaviorList[order[index]];
+                    var next = aggregate;
+                    aggregate = () => behavior.Handle(typedRequest, next, effectiveToken)
+                                      ?? throw NullStreamException(behavior);
+                }
+            }
+
+            var stream = aggregate();
+            await foreach (var item in stream.WithCancellation(effectiveToken).ConfigureAwait(false))
+            {
+                yield return item;
+            }
+        }
+        finally
+        {
+            switch (ownedInstance)
+            {
+                case IAsyncDisposable asyncDisposable:
+                    await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+                    break;
+                case IDisposable disposable:
+                    disposable.Dispose();
+                    break;
+            }
+        }
+    }
+
+    private static (CancellationToken Token, CancellationTokenSource? LinkedCts) CombineTokens(
+        CancellationToken first,
+        CancellationToken second)
+    {
+        if (!second.CanBeCanceled || second.Equals(first))
+        {
+            return (first, null);
+        }
+
+        if (!first.CanBeCanceled)
+        {
+            return (second, null);
+        }
+
+        var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(first, second);
+        return (linkedCts.Token, linkedCts);
     }
 
     private static InvalidOperationException NullStreamException(object source)
@@ -125,15 +190,6 @@ internal sealed class StreamRequestHandlerWrapperImpl<TRequest, TResponse> : Str
 
 internal static class StreamRequestHandlerResolver
 {
-    public static StreamHandlerLease<TRequest, TResponse> Resolve<TRequest, TResponse>(
-        IServiceProvider serviceProvider,
-        MediatorConfiguration? configuration)
-        where TRequest : IStreamRequest<TResponse>
-    {
-        var state = 0;
-        return Resolve<TRequest, TResponse>(serviceProvider, configuration, ref state);
-    }
-
     [UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode", Justification = ReflectionWrapperFactory.Justification)]
     [UnconditionalSuppressMessage("AOT", "IL3050:RequiresDynamicCode", Justification = ReflectionWrapperFactory.Justification)]
     public static StreamHandlerLease<TRequest, TResponse> Resolve<TRequest, TResponse>(
@@ -210,7 +266,6 @@ internal static class StreamRequestHandlerResolver
         // that matches the configured lifetime.
         var match = openMatches[0];
         object openGenericHandler;
-        object? ownedInstance = null;
         switch (match.Lifetime)
         {
             case ServiceLifetime.Singleton:
@@ -234,56 +289,32 @@ internal static class StreamRequestHandlerResolver
             }
 
             default:
-                openGenericHandler = match.Factory(serviceProvider, arguments: null);
-                ownedInstance = openGenericHandler;
-                break;
+                return new StreamHandlerLease<TRequest, TResponse>(match.Factory);
         }
 
         return new StreamHandlerLease<TRequest, TResponse>(
-            (IStreamRequestHandler<TRequest, TResponse>)openGenericHandler,
-            ownedInstance);
+            (IStreamRequestHandler<TRequest, TResponse>)openGenericHandler);
     }
 
     internal readonly struct StreamHandlerLease<TRequest, TResponse>
         where TRequest : IStreamRequest<TResponse>
     {
-        private readonly object? _ownedInstance;
-
-        public StreamHandlerLease(IStreamRequestHandler<TRequest, TResponse> handler, object? ownedInstance = null)
+        public StreamHandlerLease(IStreamRequestHandler<TRequest, TResponse> handler)
         {
             Handler = handler;
-            _ownedInstance = ownedInstance;
+            TransientFactory = null;
         }
 
-        public IStreamRequestHandler<TRequest, TResponse> Handler { get; }
-
-        public bool HasOwnedInstance => _ownedInstance is not null;
-
-        public ValueTask DisposeAsync()
+        public StreamHandlerLease(ObjectFactory transientFactory)
         {
-            switch (_ownedInstance)
-            {
-                case IAsyncDisposable asyncDisposable:
-                    return asyncDisposable.DisposeAsync();
-                case IDisposable disposable:
-                    disposable.Dispose();
-                    return default;
-                default:
-                    return default;
-            }
+            Handler = null;
+            TransientFactory = transientFactory;
         }
 
-        public void DisposeSync()
-        {
-            switch (_ownedInstance)
-            {
-                case IDisposable disposable:
-                    disposable.Dispose();
-                    break;
-                case IAsyncDisposable asyncDisposable:
-                    OpenGenericLifetimeStore.DisposeAsyncSync(asyncDisposable);
-                    break;
-            }
-        }
+        public IStreamRequestHandler<TRequest, TResponse>? Handler { get; }
+
+        public ObjectFactory? TransientFactory { get; }
+
+        public bool IsDeferredTransient => TransientFactory is not null;
     }
 }

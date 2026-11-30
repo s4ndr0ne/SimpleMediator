@@ -93,6 +93,7 @@ public static class ServiceCollectionExtensions
         services.TryAdd(new ServiceDescriptor(typeof(IPublisher), static provider => provider.GetRequiredService<IMediator>(), ServiceLifetime.Transient));
         services.TryAddScoped<OpenGenericScopedLifetimeStore>();
         services.TryAddSingleton<OpenGenericSingletonLifetimeStore>();
+        services.TryAddSingleton<MediatorRuntimeCache>();
     }
 
     /// <summary>

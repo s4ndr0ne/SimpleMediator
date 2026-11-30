@@ -178,6 +178,9 @@ internal static class OpenGenericMatcher
         return true;
     }
 
+    internal static bool CanUnify(Type pattern, Type concrete)
+        => TryUnify(pattern, concrete, new Dictionary<Type, Type>());
+
     /// <summary>
     /// Structurally unifies an interface-argument <paramref name="pattern"/> (which may
     /// contain the implementation's generic parameters) against a fully-closed

@@ -42,6 +42,7 @@ public static class OutboxServiceCollectionExtensions
     {
         public static readonly OutboxOptionsValidator Instance = new();
         private static readonly TimeSpan MaxTimerDuration = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+        private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromDays(3650);
 
         public ValidateOptionsResult Validate(string? name, OutboxOptions options)
         {
@@ -69,9 +70,9 @@ public static class OutboxServiceCollectionExtensions
                 (failures ??= []).Add("LeaseRenewalInterval must be greater than zero, less than LeaseDuration, and not exceed the maximum timer duration.");
             }
 
-            if (options.RetryDelay < TimeSpan.Zero)
+            if (options.RetryDelay < TimeSpan.Zero || options.RetryDelay > MaxRetryDelay)
             {
-                (failures ??= []).Add("RetryDelay cannot be negative.");
+                (failures ??= []).Add("RetryDelay cannot be negative or exceed 10 years.");
             }
 
             if (options.MaxDegreeOfParallelism <= 0)

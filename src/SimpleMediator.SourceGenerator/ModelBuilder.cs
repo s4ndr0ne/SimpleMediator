@@ -20,7 +20,7 @@ internal sealed class ModelBuilder
     private readonly Compilation _compilation;
     private readonly KnownSymbols _known;
     private readonly CancellationToken _cancellationToken;
-    private readonly List<Diagnostic> _diagnostics = [];
+    private readonly List<ReportedDiagnostic> _diagnostics = [];
 
     // Scanned assemblies in discovery order (current assembly first) with the expression that loads them.
     private readonly Dictionary<IAssemblySymbol, string> _assemblies = new(SymbolEqualityComparer.Default);
@@ -38,6 +38,7 @@ internal sealed class ModelBuilder
 
     // Handler types per scanned assembly; behaviors across all sources (the runtime selects by AddBehavior).
     private readonly Dictionary<IAssemblySymbol, List<INamedTypeSymbol>> _handlerTypes = new(SymbolEqualityComparer.Default);
+    private readonly List<(INamedTypeSymbol Service, string Implementation, IAssemblySymbol Assembly)> _moduleClosedRequestHandlers = [];
     private readonly List<INamedTypeSymbol> _behaviorTypes = [];
     private readonly HashSet<INamedTypeSymbol> _behaviorSet = new(SymbolEqualityComparer.Default);
     private readonly List<string> _chainedModuleCalls = [];
@@ -81,7 +82,7 @@ internal sealed class ModelBuilder
         {
             if (ContainsTypeParameters(type))
             {
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.OpenGenericMessage, location, type.ToDisplayString()));
+                _diagnostics.Add(ReportedDiagnostic.Create(_compilation, Diagnostics.OpenGenericMessage, location, type.ToDisplayString()));
                 continue;
             }
 
@@ -194,7 +195,7 @@ internal sealed class ModelBuilder
                 {
                     if (!TryAddRegisteredAssembly(semanticModel, assemblyArgument, out var registeredAssembly))
                     {
-                        _diagnostics.Add(Diagnostic.Create(Diagnostics.AssemblyNotResolvable, assemblyArgument.GetLocation()));
+                        _diagnostics.Add(ReportedDiagnostic.Create(_compilation, Diagnostics.AssemblyNotResolvable, assemblyArgument.GetLocation()));
                     }
                     else if (registeredAssembly is not null && HasNonNullAssemblyFilter(semanticModel, invocation, method))
                     {
@@ -221,7 +222,7 @@ internal sealed class ModelBuilder
                     }
                     else
                     {
-                        _diagnostics.Add(Diagnostic.Create(Diagnostics.BehaviorNotTypeOf, behaviorArgument.GetLocation()));
+                        _diagnostics.Add(ReportedDiagnostic.Create(_compilation, Diagnostics.BehaviorNotTypeOf, behaviorArgument.GetLocation()));
                     }
                 }
 
@@ -429,9 +430,18 @@ internal sealed class ModelBuilder
         var handlerTypes = new List<INamedTypeSymbol>();
         _handlerTypes[assembly] = handlerTypes;
 
+        // Never scan SimpleMediator's own assembly for user handlers/behaviors (it contains
+        // internal open-generic infrastructure such as ValueTaskRequestHandlerAdapter<,>).
+        if (KnownSymbols.Equal(assembly, _known.Request.ContainingAssembly))
+        {
+            return;
+        }
+
         // If a referenced assembly has [assembly: GenerateSimpleMediatorModule], its own generated
         // SimpleMediatorGeneratedModule_{Name}.Populate method already registers its public AND internal
-        // handlers, messages, and assembly entry. Delegate to it instead of duplicating registrations here!
+        // closed handlers, messages, and assembly entry. Delegate to it instead of duplicating closed
+        // registrations here, while still collecting accessible open-generic handlers so they can close
+        // over host-defined message types.
         if (!KnownSymbols.Equal(assembly, _compilation.Assembly) &&
             TryGetModuleName(assembly, out var referencedModuleName) &&
             referencedModuleName is not null)
@@ -442,8 +452,6 @@ internal sealed class ModelBuilder
                 _chainedModuleCalls.Add(call);
             }
 
-            // Still discover public messages from the module so open-generic handlers/behaviors in the
-            // host project can close over them.
             foreach (var type in EnumerateTypes(assembly.GlobalNamespace))
             {
                 _cancellationToken.ThrowIfCancellationRequested();
@@ -458,9 +466,60 @@ internal sealed class ModelBuilder
                     AddMessage(type);
                 }
 
-                if (type.TypeKind == TypeKind.Class &&
-                    ImplementsBehaviorInterface(type) &&
-                    IsAccessible(type, report: false))
+                if (type.TypeKind is not (TypeKind.Class or TypeKind.Struct))
+                {
+                    continue;
+                }
+
+                var isModuleHandler = false;
+                var isModuleBehavior = false;
+                foreach (var implemented in type.AllInterfaces)
+                {
+                    var definition = implemented.OriginalDefinition;
+                    if (!isModuleHandler && _known.IsHandlerInterface(definition))
+                    {
+                        isModuleHandler = true;
+                    }
+
+                    if (!isModuleBehavior && _known.IsBehaviorInterface(definition))
+                    {
+                        isModuleBehavior = true;
+                    }
+
+                    if (isModuleHandler && isModuleBehavior)
+                    {
+                        break;
+                    }
+                }
+
+                if (isModuleHandler && IsAccessible(type, report: false))
+                {
+                    if (type.IsGenericType)
+                    {
+                        handlerTypes.Add(type);
+                    }
+                    else
+                    {
+                        foreach (var implemented in type.AllInterfaces)
+                        {
+                            if (!_known.IsHandlerInterface(implemented.OriginalDefinition))
+                            {
+                                continue;
+                            }
+
+                            AddMessage(implemented.TypeArguments[0]);
+                            if ((KnownSymbols.Equal(implemented.OriginalDefinition, _known.RequestHandler) ||
+                                 KnownSymbols.Equal(implemented.OriginalDefinition, _known.ValueTaskRequestHandler) ||
+                                 KnownSymbols.Equal(implemented.OriginalDefinition, _known.StreamRequestHandler)) &&
+                                IsAccessible(implemented, report: false))
+                            {
+                                _moduleClosedRequestHandlers.Add((implemented, Render(type), assembly));
+                            }
+                        }
+                    }
+                }
+
+                if (isModuleBehavior && IsAccessible(type, report: false))
                 {
                     AddBehaviorType(type);
                 }
@@ -486,7 +545,7 @@ internal sealed class ModelBuilder
                 AddMessage(type);
             }
 
-            if (type.TypeKind != TypeKind.Class)
+            if (type.TypeKind is not (TypeKind.Class or TypeKind.Struct))
             {
                 continue;
             }
@@ -534,19 +593,6 @@ internal sealed class ModelBuilder
                 AddBehaviorType(type);
             }
         }
-    }
-
-    private bool ImplementsBehaviorInterface(INamedTypeSymbol type)
-    {
-        foreach (var implemented in type.AllInterfaces)
-        {
-            if (_known.IsBehaviorInterface(implemented.OriginalDefinition))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private void AddBehaviorType(INamedTypeSymbol behavior)
@@ -616,7 +662,7 @@ internal sealed class ModelBuilder
 
                     if (!type.IsGenericType)
                     {
-                        if (IsAccessible(implemented, report: true, location: type.Locations.FirstOrDefault(location => location.IsInSource)))
+                        if (IsAccessible(implemented, report: true, location: GetLocalSourceLocation(type)))
                         {
                             closedRegistrations.Add((implemented, type));
                         }
@@ -658,10 +704,27 @@ internal sealed class ModelBuilder
                         var implementations = entry.Implementations;
 
                         implementations.Add((renderedImplementation,
-                            type.Locations.FirstOrDefault(location => location.IsInSource),
+                            GetLocalSourceLocation(type),
                             type.ContainingAssembly!));
                     }
                 }
+            }
+        }
+
+        foreach (var (service, renderedImplementation, moduleAssembly) in _moduleClosedRequestHandlers)
+        {
+            var handlerKey = KnownSymbols.Equal(service.OriginalDefinition, _known.StreamRequestHandler)
+                ? "stream|" + Render(service.TypeArguments[0]) + "|" + Render(service.TypeArguments[1])
+                : "request|" + Render(service.TypeArguments[0]) + "|" + Render(service.TypeArguments[1]);
+            if (!requestHandlers.TryGetValue(handlerKey, out var entry))
+            {
+                entry = (service, []);
+                requestHandlers.Add(handlerKey, entry);
+            }
+
+            if (!entry.Implementations.Any(existing => string.Equals(existing.Implementation, renderedImplementation, StringComparison.Ordinal)))
+            {
+                entry.Implementations.Add((renderedImplementation, null, moduleAssembly));
             }
         }
 
@@ -678,7 +741,8 @@ internal sealed class ModelBuilder
                 continue;
             }
 
-            _diagnostics.Add(Diagnostic.Create(
+            _diagnostics.Add(ReportedDiagnostic.Create(
+                _compilation,
                 Diagnostics.DuplicateRequestHandler,
                 reportableImplementations.Select(implementation => implementation.Location).FirstOrDefault(location => location is not null) ?? Location.None,
                 entry.Service.TypeArguments[0].ToDisplayString(),
@@ -707,7 +771,7 @@ internal sealed class ModelBuilder
 
                 if (!IsOpenDefinition(behavior))
                 {
-                    if (IsAccessible(implemented, report: true, location: behavior.Locations.FirstOrDefault(location => location.IsInSource)))
+                    if (IsAccessible(implemented, report: true, location: GetLocalSourceLocation(behavior)))
                     {
                         closedRegistrations.Add((implemented, behavior));
                     }
@@ -738,9 +802,18 @@ internal sealed class ModelBuilder
 
     private void ReportUnused(INamedTypeSymbol type)
     {
-        if (type.Locations.FirstOrDefault(location => location.IsInSource) is { } location)
+        // In an exported [GenerateSimpleMediatorModule] library, public open-generic handlers and
+        // behaviors are meant to close over requests defined in downstream consuming projects.
+        if (_exportedModuleName is not null &&
+            _compilation.IsSymbolAccessibleWithin(type.OriginalDefinition, _compilation.Assembly) &&
+            type.DeclaredAccessibility == Accessibility.Public)
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.OpenGenericUnused, location, type.ToDisplayString()));
+            return;
+        }
+
+        if (GetLocalSourceLocation(type) is { } location)
+        {
+            _diagnostics.Add(ReportedDiagnostic.Create(_compilation, Diagnostics.OpenGenericUnused, location, type.ToDisplayString()));
         }
     }
 
@@ -933,18 +1006,34 @@ internal sealed class ModelBuilder
             var offending = FindFirstInaccessibleNamedType(type);
             if (offending is not null && _reportedInaccessible.Add(offending.OriginalDefinition))
             {
-                var reportLocation = location ?? offending.Locations.FirstOrDefault(candidate => candidate.IsInSource);
+                var reportLocation = location ?? GetLocalSourceLocation(offending);
 
-                // Inaccessible metadata types are simply invisible to the generator; only source types are reported.
+                // Inaccessible metadata or referenced-project types are simply invisible to the generator;
+                // only source types from the current compilation are reported.
                 if (reportLocation is not null)
                 {
                     var reason = IsFileLocal(offending) ? "file-local type" : "it is " + DescribeAccessibility(offending);
-                    _diagnostics.Add(Diagnostic.Create(Diagnostics.InaccessibleType, reportLocation, offending.ToDisplayString(), reason));
+                    _diagnostics.Add(ReportedDiagnostic.Create(_compilation, Diagnostics.InaccessibleType, reportLocation, offending.ToDisplayString(), reason));
                 }
             }
         }
 
         return accessible;
+    }
+
+    private Location? GetLocalSourceLocation(ISymbol symbol)
+    {
+        foreach (var candidate in symbol.Locations)
+        {
+            if (candidate.IsInSource &&
+                candidate.SourceTree is not null &&
+                _compilation.ContainsSyntaxTree(candidate.SourceTree))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
     }
 
     private INamedTypeSymbol? FindFirstInaccessibleNamedType(ITypeSymbol type)

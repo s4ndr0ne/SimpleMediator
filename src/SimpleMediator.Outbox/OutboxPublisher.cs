@@ -7,9 +7,11 @@ internal sealed class OutboxPublisher(
     IOutboxStore store,
     IOutboxSerializer serializer,
     TimeProvider? timeProvider = null,
-    IOutboxSignal? signal = null) : IOutboxPublisher
+    IOutboxSignal? signal = null,
+    OutboxOptions? options = null) : IOutboxPublisher
 {
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
+    private readonly bool _pulseOnEnqueue = options?.PulseOnEnqueue ?? true;
 
     public async Task EnqueueAsync<TNotification>(
         TNotification notification,
@@ -20,6 +22,9 @@ internal sealed class OutboxPublisher(
         var message = serializer.Serialize(notification, Guid.NewGuid(), _timeProvider.GetUtcNow());
         ArgumentNullException.ThrowIfNull(message);
         await store.EnqueueAsync(message, cancellationToken).ConfigureAwait(false);
-        signal?.Pulse();
+        if (_pulseOnEnqueue)
+        {
+            signal?.Pulse();
+        }
     }
 }

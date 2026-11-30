@@ -290,6 +290,8 @@ public class LoggingStreamBehavior<TRequest, TResponse> : IStreamPipelineBehavio
 }
 ```
 
+When a token is passed to `CreateStream(request, ct1)` and/or `.WithCancellation(ct2)`, SimpleMediator combines both tokens and propagates the effective `CancellationToken` through every `IStreamPipelineBehavior` and into the stream handler. For `Transient` custom-mapped open-generic stream handlers, a fresh instance is created at the start of each enumeration and disposed when that enumeration completes.
+
 ### Notifications
 Notifications are broadcast messages sent to every registered handler.
 
@@ -311,12 +313,13 @@ Publishing a notification with **no** registered handler is a silent no-op, not 
 Opt into parallel dispatch only when handlers are independent, or supply a custom `INotificationPublisher` / `INotificationBehavior<TNotification>`:
 
 ```csharp
+// Optional: custom publisher implementation (overrides NotificationPublishStrategy)
+// services.AddSingleton<INotificationPublisher, ResilientNotificationPublisher>();
+
 services.AddSimpleMediator(options =>
 {
     options.RegisterAssembly(typeof(Program).Assembly);
     options.NotificationPublishStrategy = NotificationPublishStrategy.Parallel;
-    // Optional: custom publisher implementation (overrides NotificationPublishStrategy)
-    // options.NotificationPublisherType = typeof(ResilientNotificationPublisher);
     // Optional: ordered notification middleware (open-generic or closed)
     // options.AddNotificationBehavior(typeof(NotificationLoggingBehavior<>));
 });
@@ -378,12 +381,16 @@ services.AddSimpleMediatorOutbox(options =>
 {
     options.BatchSize = 32;
     options.PollingInterval = TimeSpan.FromSeconds(5);
-    options.ClaimFullBatch = true;        // Claim the whole batch up front to reduce multi-worker contention
+    options.ClaimFullBatch = true;        // Claim the whole batch up front to reduce database round-trips
     options.MaxDegreeOfParallelism = 4;   // Dispatch up to 4 leased messages concurrently in isolated DI scopes
+    // Optional: custom exponential backoff / jitter per failed attempt
+    // options.RetryDelayProvider = (lease, ex) => TimeSpan.FromSeconds(10);
+    // Optional: defer wakeup signal until after your explicit DB transaction commits
+    // options.PulseOnEnqueue = false;
 });
 ```
 
-Inject `IOutboxPublisher` where notifications are raised and call `Publish` (which persists via `IOutboxStore.EnqueueAsync` and immediately pulses `IOutboxSignal` so the background worker wakes up without waiting for `PollingInterval`). Both `OutboxPublisher` and `OutboxDispatcherService` use `TimeProvider` (defaulting to `TimeProvider.System` via `TryAddSingleton`) for deterministic testing. While a handler runs, the worker renews the lease every `LeaseRenewalInterval` (20 seconds by default, less than the one-minute default lease); a lost lease cancels dispatch. Delivery is **at least once**, not exactly once: a process can fail after a handler ran but before the row was marked processed, so notification handlers should be idempotent. `TryClaimAsync` must atomically lease a row across workers and return a unique `OutboxLease.LeaseToken` per claim. `RenewLeaseAsync`, `MarkProcessedAsync` and `MarkFailedAsync` must act only when that token is still current; `RenewLeaseAsync` returns `false` when the lease expired or another worker reclaimed the message. The store implementation owns persistence schema, attempt limits, and dead-letter policy.
+Inject `IOutboxPublisher` where notifications are raised and call `EnqueueAsync` (which persists via `IOutboxStore.EnqueueAsync` and, when `PulseOnEnqueue` is `true`, pulses `IOutboxSignal` immediately so the background worker wakes up without waiting for `PollingInterval`; when `EnqueueAsync` runs inside an uncommitted database transaction, set `PulseOnEnqueue = false` and call `IOutboxSignal.Pulse()` after committing). Both `OutboxPublisher` and `OutboxDispatcherService` use `TimeProvider` (defaulting to `TimeProvider.System` via `TryAddSingleton`) for deterministic testing. While messages wait in a claimed batch or run inside a handler, the worker renews leases seamlessly every `LeaseRenewalInterval` (20 seconds by default, less than the one-minute default lease) without a handoff gap; a lost lease cancels dispatch. Delivery is **at least once**, not exactly once: a process can fail after a handler ran but before the row was marked processed, so notification handlers should be idempotent. `ClaimBatchAsync` must atomically lease ready rows across workers and return a unique `OutboxLease.LeaseToken` per claim. `RenewLeaseAsync`, `MarkProcessedAsync` and `MarkFailedAsync` must act only when that token is still current; `RenewLeaseAsync` returns `false` when the lease expired or another worker reclaimed the message. The store implementation owns persistence schema, attempt limits, and dead-letter policy.
 
 ### Pre / Post Request Handlers
 Lightweight hooks that run *inside* the behavior pipeline, right before or after the main handler.
@@ -552,7 +559,8 @@ Basic structural validation runs during **every** `AddSimpleMediator` call, with
 `ValidateOnBuild` (or an explicit `services.ValidateSimpleMediator()`) additionally enables the *conflict* checks, which are the ones that would otherwise surface on live traffic:
 
 - multiple registrations for the same request or stream handler slot, counting `IRequestHandler<,>` and `IValueTaskRequestHandler<,>` together (whether by type, factory, or instance);
-- a closed request or stream handler that is *also* matched by a scanned custom-mapped open-generic handler or by a native DI open-generic `IRequestHandler<,>`, `IValueTaskRequestHandler<,>`, or `IStreamRequestHandler<,>` registration.
+- a closed request or stream handler that is *also* matched by a scanned custom-mapped open-generic handler or by a native DI open-generic `IRequestHandler<,>`, `IValueTaskRequestHandler<,>`, or `IStreamRequestHandler<,>` registration;
+- duplicate open-generic registrations, unconstrained native open-generic handlers overlapping other open-generic handlers, or a single custom-mapped open-generic handler implementing both `IRequestHandler<,>` and `IValueTaskRequestHandler<,>` for the same request pattern.
 
 Conflict validation can only see request types that have a closed registration; it cannot predict every request type an application may send. The singleton check recursively inspects registered implementation types for custom-mapped open-generic handlers, but cannot inspect factory registrations or dependencies resolved dynamically through `IServiceProvider`. Enable the host provider's `ValidateOnBuild` and `ValidateScopes` as additional safeguards for the rest of the application's service graph.
 
@@ -614,8 +622,9 @@ On `net8.0` and `net10.0`, SimpleMediator includes built-in, zero-dependency Ope
 
 - **`ActivitySource`**: `SimpleMediatorDiagnostics.ActivitySourceName` (`"SimpleMediator"`)
 - **`Meter`**: `SimpleMediatorDiagnostics.MeterName` (`"SimpleMediator"`)
-  - `simplemediator.request.duration` (`ms`, tagged with `mediator.request.type` and `mediator.status`)
-  - `simplemediator.notification.duration` (`ms`, tagged with `mediator.notification.type` and `mediator.status`)
+  - `mediator.request.duration` (`ms`, tagged with `mediator.request.type` and `mediator.status`)
+  - `mediator.notification.duration` (`ms`, tagged with `mediator.notification.type` and `mediator.status`)
+  - `mediator.stream.duration` (`ms`, tagged with `mediator.request.type` and `mediator.status`)
 
 Enable it on `SimpleMediatorOptions` and subscribe with OpenTelemetry:
 
@@ -726,7 +735,7 @@ using SimpleMediator;
 [assembly: GenerateSimpleMediatorModule("Ordering")]
 ```
 
-When the host project calls `services.AddSimpleMediatorGenerated(...)`, its generator automatically discovers all referenced assemblies marked with `[GenerateSimpleMediatorModule]` and chains their `Populate` methods, registering their `internal` and `public` handlers without reflection or `InternalsVisibleTo`.
+When the host project calls `services.AddSimpleMediatorGenerated(...)`, its generator automatically discovers referenced assemblies marked with `[GenerateSimpleMediatorModule]` (when passed to `RegisterAssembly`), chains their `Populate` methods to register their `internal` and `public` closed handlers without reflection or `InternalsVisibleTo`, and closes any accessible open-generic handlers from those modules over message types declared in the host project.
 
 What the generator sees, and therefore what works under AOT:
 
@@ -779,7 +788,7 @@ SimpleMediator uses a **hybrid approach**:
 
 Per `Send`, on top of your handler's own work, SimpleMediator performs:
 
-- one cache lookup keyed by `(requestType, responseType)` — lock-free on the hot path (with `MediatorConfiguration` already captured by the wrapper, avoiding any per-call `GetService<MediatorConfiguration>()` lookup);
+- one cache lookup keyed by `requestType` (`GetOrAddByPrimaryType`, with automatic fallback to `(requestType, responseType)` only when a request type implements multiple `IRequest<TResponse>` contracts) — lock-free on the hot path, isolated per `ServiceProvider` container via `MediatorRuntimeCache`, and with `MediatorConfiguration` already captured by the wrapper (avoiding any per-call `GetService<MediatorConfiguration>()` lookup);
 - `GetServices<IRequestHandler<,>>()` for handler selection;
 - **Fast path (no pre/post handlers or pipeline behaviors for `(TRequest, TResponse)`)**: after the first request probes the container once, subsequent requests skip `GetServices<IPreRequestHandler<,>>()`, `GetServices<IPostRequestHandler<,>>()` and `GetServices<IPipelineBehavior<,>>()` completely (0 array allocations, 0 extra DI lookups) and return the handler's `Task<TResponse>` directly without an `async` state machine when it completes synchronously;
 - **Single-behavior fast path**: when exactly one pipeline behavior is registered (without pre/post-handlers), it is resolved directly via `GetService<IPipelineBehavior<,>>()` bypassing Microsoft DI's `T[1]` array allocation and order-cache lookups, and runs through `ExecuteWithSingleBehavior` with no step loop or delegate chain allocations;
