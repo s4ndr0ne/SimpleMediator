@@ -33,12 +33,16 @@ Set-StrictMode -Version Latest
 # pass. Each entry must have a matching report, otherwise the gate fails (guards against a test
 # project silently dropping the collector, as happened before).
 #
-# Current measured baselines (2026-11-30): SimpleMediator 81.1% / 71.8%, Outbox 65.2% / 54.5%,
-# SourceGenerator 83.1% / 69.0%. The thresholds sit ~2 points below so concurrent tests cannot make
-# the gate flaky; the Outbox package is the lowest and the next candidate for new tests.
+# IMPORTANT: these are calibrated on a Release build. Debug builds keep many more sequence points
+# (e.g. SimpleMediator: 2398 lines in Release vs 3349 in Debug), so a Debug run reports a different
+# denominator and will fail these numbers even with identical tests. Always collect Release.
+#
+# Current measured baselines (Release, 2026-11-30, source-generated files excluded): SimpleMediator
+# 81.2% / 71.9%, Outbox 71.7% / 58.8%, SourceGenerator 83.1% / 69.0%. Thresholds sit ~2 points
+# below. Raise them when coverage improves; never lower them to get a build green.
 $thresholds = @(
-    [pscustomobject]@{ Assembly = 'SimpleMediator';                    Line = 80.0; Branch = 70.0 }
-    [pscustomobject]@{ Assembly = 'SimpleMediator.Outbox';             Line = 63.0; Branch = 52.0 }
+    [pscustomobject]@{ Assembly = 'SimpleMediator';                    Line = 79.5; Branch = 70.0 }
+    [pscustomobject]@{ Assembly = 'SimpleMediator.Outbox';             Line = 69.5; Branch = 56.5 }
     [pscustomobject]@{ Assembly = 'SimpleMediator.SourceGenerator';    Line = 81.0; Branch = 67.0 }
 )
 
@@ -58,15 +62,22 @@ $branchCounts = @{}
 foreach ($report in $reports) {
     $xml = [xml](Get-Content -LiteralPath $report.FullName -Raw)
 
+    if ($null -eq $xml.coverage -or $null -eq $xml.coverage.packages) { continue }
+
     foreach ($package in $xml.coverage.packages.package) {
         $assembly = $package.GetAttribute('name')
         foreach ($class in $package.classes.class) {
-            $file = $class.GetAttribute('filename')
+            # Key by declaring type plus the file *name* (never the full path). Paths differ between
+            # machines, configurations and SourceLink mappings, so a path-based key would count the
+            # same line twice instead of merging the hits; the file name is stable and still keeps
+            # the files of a partial type apart (their line numbers overlap).
+            $typeName = $class.GetAttribute('name')
+            $fileName = [System.IO.Path]::GetFileName($class.GetAttribute('filename'))
             foreach ($line in $class.lines.line) {
                 $number = $line.GetAttribute('number')
                 if ([string]::IsNullOrEmpty($number)) { continue }
 
-                $key = '{0}|{1}|{2}' -f $assembly, $file, $number
+                $key = '{0}|{1}|{2}|{3}' -f $assembly, $typeName, $fileName, $number
 
                 $hits = 0
                 [void][int]::TryParse($line.GetAttribute('hits'), [ref]$hits)

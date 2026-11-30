@@ -15,8 +15,14 @@
           <Include>[SimpleMediator]*,[SimpleMediator.Outbox]*,[SimpleMediator.SourceGenerator]*</Include>
           <!-- Compiler-emitted plumbing that carries no product logic. -->
           <Exclude>[SimpleMediator*]*.EmbeddedAttribute,[SimpleMediator*]*.NullableAttribute,[SimpleMediator*]*.RefSafetyRulesAttribute</Exclude>
+          <!-- Source-generated code (LoggerMessage partials, etc.) is emitted under obj/ with a path
+               that differs per target framework; counting it both inflates and destabilises the
+               denominator. The gate measures hand-written code only. -->
+          <ExcludeByFile>**/obj/**,**/*.g.cs,**/*.Generated.cs</ExcludeByFile>
           <SingleHit>false</SingleHit>
-          <UseSourceLink>true</UseSourceLink>
+          <!-- Keeps reports identical between local and CI runs: SourceLink path mapping can differ
+               per environment and is not needed here. -->
+          <UseSourceLink>false</UseSourceLink>
         </Configuration>
       </DataCollector>
     </DataCollectors>

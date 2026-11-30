@@ -38,7 +38,9 @@
   <PropertyGroup Condition="'$(MSBuildProjectName)' == 'SimpleMediator'">
     <PackageId>s4ndr0ne.SimpleMediator</PackageId>
     <EnablePackageValidation>true</EnablePackageValidation>
-    <!-- Last version published to nuget.org: API/behaviour changes against it fail the pack. -->
+    <!-- Last version published to nuget.org: API/behaviour changes against it fail the pack.
+         Validation compares *assembly* versions, so packing with NoBuild must follow a build that
+         set the same Version (a plain build stamps 0.0.0.0 and fails with CP0003). -->
     <PackageValidationBaselineVersion>4.3.0</PackageValidationBaselineVersion>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>

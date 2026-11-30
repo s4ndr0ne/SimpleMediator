@@ -34,14 +34,21 @@ jobs:
     - name: Restore and audit dependencies
       run: dotnet restore -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=low -warnaserror:NU1901,NU1902,NU1903,NU1904
     - name: Build
-      run: dotnet build --no-restore
+      run: dotnet build --configuration Release --no-restore
+    # Coverage is collected and gated on a single OS so the numbers are deterministic; the other
+    # matrix legs still run the full test suite.
     - name: Test
-      run: dotnet test --no-build --verbosity normal --collect:"XPlat Code Coverage" --settings coverlet.runsettings --results-directory artifacts/coverage --logger trx
+      if: matrix.os != 'ubuntu-latest'
+      run: dotnet test --configuration Release --no-build --verbosity normal
+    - name: Test with coverage
+      if: matrix.os == 'ubuntu-latest'
+      run: dotnet test --configuration Release --no-build --verbosity normal --collect:"XPlat Code Coverage" --settings coverlet.runsettings --results-directory artifacts/coverage --logger trx
     - name: Check coverage thresholds
+      if: matrix.os == 'ubuntu-latest'
       shell: pwsh
       run: ./eng/check-coverage.ps1 -ResultsDirectory artifacts/coverage
     - name: Upload test and coverage results
-      if: always()
+      if: always() && matrix.os == 'ubuntu-latest'
       uses: actions/upload-artifact@v4
       with:
         name: test-results-${{ matrix.os }}
@@ -67,12 +74,14 @@ jobs:
     - name: Restore dependencies
       run: dotnet restore
     - name: Build
-      run: dotnet build --configuration Release --no-restore
+      # The version must be >= PackageValidationBaselineVersion: baseline validation compares
+      # assembly versions, and a build without -p:Version stamps 0.0.0.0 (CP0003).
+      run: dotnet build --configuration Release --no-restore -p:Version=99.0.0-ci
     - name: Pack
       # Packs every IsPackable project: the runtime library, source generator, and outbox.
-      run: dotnet pack SimpleMediator.sln --configuration Release --no-build -p:Version=0.0.0-ci -p:PackageVersion=0.0.0-ci -o ./artifacts
+      run: dotnet pack SimpleMediator.sln --configuration Release --no-build -p:Version=99.0.0-ci -p:PackageVersion=99.0.0-ci -o ./artifacts
     - name: Verify package consumer
-      run: bash eng/verify-package.sh ./artifacts 0.0.0-ci
+      run: bash eng/verify-package.sh ./artifacts 99.0.0-ci
 
   # Native AOT smoke test. The sample registers the console handlers through the source generator
   # (AddSimpleMediatorGenerated) and is published with PublishAot: the publish must produce no
