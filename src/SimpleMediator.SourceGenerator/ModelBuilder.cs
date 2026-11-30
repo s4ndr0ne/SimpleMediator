@@ -783,7 +783,8 @@ internal sealed class ModelBuilder
 
             var typeArguments = definition.TypeParameters.Select(parameter => bindings[parameter]).ToArray();
             if (!SatisfiesConstraints(definition, typeArguments, bindings) ||
-                !typeArguments.All(argument => IsAccessible(argument, report: false)))
+                !typeArguments.All(argument => IsAccessible(argument, report: false)) ||
+                !arguments.All(argument => IsAccessible(argument, report: false)))
             {
                 continue;
             }
@@ -927,20 +928,66 @@ internal sealed class ModelBuilder
     private bool IsAccessible(ITypeSymbol type, bool report, Location? location = null)
     {
         var accessible = IsAccessibleCore(type);
-        if (!accessible && report && type is INamedTypeSymbol named &&
-            _reportedInaccessible.Add(named.OriginalDefinition))
+        if (!accessible && report)
         {
-            var reportLocation = location ?? named.Locations.FirstOrDefault(candidate => candidate.IsInSource);
-
-            // Inaccessible metadata types are simply invisible to the generator; only source types are reported.
-            if (reportLocation is not null)
+            var offending = FindFirstInaccessibleNamedType(type);
+            if (offending is not null && _reportedInaccessible.Add(offending.OriginalDefinition))
             {
-                var reason = named.IsFileLocal ? "file-local type" : "it is " + DescribeAccessibility(named);
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.InaccessibleType, reportLocation, named.ToDisplayString(), reason));
+                var reportLocation = location ?? offending.Locations.FirstOrDefault(candidate => candidate.IsInSource);
+
+                // Inaccessible metadata types are simply invisible to the generator; only source types are reported.
+                if (reportLocation is not null)
+                {
+                    var reason = IsFileLocal(offending) ? "file-local type" : "it is " + DescribeAccessibility(offending);
+                    _diagnostics.Add(Diagnostic.Create(Diagnostics.InaccessibleType, reportLocation, offending.ToDisplayString(), reason));
+                }
             }
         }
 
         return accessible;
+    }
+
+    private INamedTypeSymbol? FindFirstInaccessibleNamedType(ITypeSymbol type)
+    {
+        switch (type)
+        {
+            case IArrayTypeSymbol array:
+                return FindFirstInaccessibleNamedType(array.ElementType);
+
+            case INamedTypeSymbol named:
+                if (named.TypeKind == TypeKind.Error || named.IsAnonymousType)
+                {
+                    return null;
+                }
+
+                if (IsFileLocal(named) || !_compilation.IsSymbolAccessibleWithin(named.OriginalDefinition, _compilation.Assembly))
+                {
+                    return named;
+                }
+
+                if (named.ContainingType is not null)
+                {
+                    var offendingContaining = FindFirstInaccessibleNamedType(named.ContainingType);
+                    if (offendingContaining is not null)
+                    {
+                        return offendingContaining;
+                    }
+                }
+
+                foreach (var argument in named.TypeArguments)
+                {
+                    var offendingArgument = FindFirstInaccessibleNamedType(argument);
+                    if (offendingArgument is not null)
+                    {
+                        return offendingArgument;
+                    }
+                }
+
+                return null;
+
+            default:
+                return null;
+        }
     }
 
     private static string DescribeAccessibility(INamedTypeSymbol type)

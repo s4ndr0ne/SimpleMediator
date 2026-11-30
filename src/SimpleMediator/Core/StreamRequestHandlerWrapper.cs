@@ -217,7 +217,7 @@ internal static class StreamRequestHandlerResolver
             {
                 var store = serviceProvider.GetRequiredService<OpenGenericSingletonLifetimeStore>();
                 openGenericHandler = store.GetOrAdd(
-                    (match.ImplementationType, match.RequestType, match.ResponseType),
+                    (typeof(IStreamRequestHandler<,>), match.ImplementationType, match.RequestType, match.ResponseType),
                     match.Factory,
                     store.RootProvider);
                 break;
@@ -227,7 +227,7 @@ internal static class StreamRequestHandlerResolver
             {
                 var store = serviceProvider.GetRequiredService<OpenGenericScopedLifetimeStore>();
                 openGenericHandler = store.GetOrAdd(
-                    (match.ImplementationType, match.RequestType, match.ResponseType),
+                    (typeof(IStreamRequestHandler<,>), match.ImplementationType, match.RequestType, match.ResponseType),
                     match.Factory,
                     serviceProvider);
                 break;

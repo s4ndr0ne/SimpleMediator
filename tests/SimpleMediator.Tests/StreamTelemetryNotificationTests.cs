@@ -292,4 +292,55 @@ public sealed class StreamTelemetryNotificationTests
             Assert.Contains((nameof(SyncThrowingTelemetryRequest), ActivityStatusCode.Error), stoppedActivities);
         }
     }
+
+    public sealed record StructHandlerRequest(string Value) : IRequest<string>;
+
+    public readonly struct StructRequestHandler : IRequestHandler<StructHandlerRequest, string>
+    {
+        public StructRequestHandler()
+        {
+        }
+
+        public Task<string> Handle(StructHandlerRequest request, CancellationToken cancellationToken)
+            => Task.FromResult("struct:" + request.Value);
+    }
+
+    public sealed record MultiCtorRequest(string Value) : IRequest<string>;
+
+    public sealed class MultiCtorDependency
+    {
+        public string Prefix => "dep:";
+    }
+
+    public sealed class MultiCtorRequestHandler : IRequestHandler<MultiCtorRequest, string>
+    {
+        private readonly string _prefix;
+
+        public MultiCtorRequestHandler() => _prefix = "default:";
+
+        public MultiCtorRequestHandler(MultiCtorDependency dependency) => _prefix = dependency.Prefix;
+
+        public Task<string> Handle(MultiCtorRequest request, CancellationToken cancellationToken)
+            => Task.FromResult(_prefix + request.Value);
+    }
+
+    [Fact]
+    public async Task AddSimpleMediator_accepts_struct_and_multi_constructor_handlers()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<MultiCtorDependency>();
+        services.AddSimpleMediator(options =>
+        {
+            options.RegisterAssembly(
+                typeof(StreamTelemetryNotificationTests).Assembly,
+                type => type == typeof(StructRequestHandler) || type == typeof(MultiCtorRequestHandler));
+        });
+
+        using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var mediator = scope.ServiceProvider.GetRequiredService<IMediator>();
+
+        Assert.Equal("struct:hi", await mediator.Send(new StructHandlerRequest("hi")));
+        Assert.Equal("dep:hi", await mediator.Send(new MultiCtorRequest("hi")));
+    }
 }

@@ -11,12 +11,12 @@ namespace SimpleMediator.Core;
 internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
 {
     private readonly object _gate = new();
-    private readonly Dictionary<(Type Implementation, Type Request, Type Response), object> _instances = new();
-    private Dictionary<(Type Implementation, Type Request, Type Response), Lazy<object>>? _inFlight;
+    private readonly Dictionary<(Type ServiceKind, Type Implementation, Type Request, Type Response), object> _instances = new();
+    private Dictionary<(Type ServiceKind, Type Implementation, Type Request, Type Response), Lazy<object>>? _inFlight;
     private bool _disposed;
 
     public object GetOrAdd(
-        (Type Implementation, Type Request, Type Response) key,
+        (Type ServiceKind, Type Implementation, Type Request, Type Response) key,
         Func<object> factory)
     {
         lock (_gate)
@@ -34,7 +34,7 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
     }
 
     public object GetOrAdd(
-        (Type Implementation, Type Request, Type Response) key,
+        (Type ServiceKind, Type Implementation, Type Request, Type Response) key,
         ObjectFactory factory,
         IServiceProvider serviceProvider)
     {
@@ -55,7 +55,7 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
     }
 
     private object GetOrAddSlow(
-        (Type Implementation, Type Request, Type Response) key,
+        (Type ServiceKind, Type Implementation, Type Request, Type Response) key,
         Func<Lazy<object>> createLazy)
     {
         Lazy<object>? lazy;
@@ -67,7 +67,7 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
                 return existing;
             }
 
-            _inFlight ??= new Dictionary<(Type Implementation, Type Request, Type Response), Lazy<object>>();
+            _inFlight ??= new Dictionary<(Type ServiceKind, Type Implementation, Type Request, Type Response), Lazy<object>>();
             if (!_inFlight.TryGetValue(key, out lazy))
             {
                 lazy = createLazy();

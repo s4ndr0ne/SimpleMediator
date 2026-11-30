@@ -158,6 +158,15 @@ internal static class MediatorRegistrationValidator
 
         // Microsoft DI resolves a single service from the LAST registration; an enumerable receives all.
         IEnumerable<ServiceDescriptor> relevant = isEnumerable ? descriptors : [descriptors[descriptors.Count - 1]];
+        if (serviceType.ContainsGenericParameters && serviceType.IsGenericType)
+        {
+            var closedOverrides = FindClosedGenericOverrides(services, serviceType.GetGenericTypeDefinition(), isKeyed, serviceKey);
+            if (closedOverrides.Count > 0)
+            {
+                relevant = relevant.Concat(closedOverrides);
+            }
+        }
+
         foreach (var descriptor in relevant)
         {
             if (descriptor.Lifetime is ServiceLifetime.Scoped or ServiceLifetime.Transient)
@@ -210,6 +219,16 @@ internal static class MediatorRegistrationValidator
         return services.Where(descriptor => descriptor.IsKeyedService == isKeyed &&
             (!isKeyed || Equals(descriptor.ServiceKey, serviceKey)) &&
             (descriptor.ServiceType == definition || (isEnumerable && descriptor.ServiceType == serviceType))).ToList();
+    }
+
+    private static List<ServiceDescriptor> FindClosedGenericOverrides(
+        IServiceCollection services, Type openGenericDefinition, bool isKeyed, object? serviceKey)
+    {
+        return services.Where(descriptor => descriptor.IsKeyedService == isKeyed &&
+            (!isKeyed || Equals(descriptor.ServiceKey, serviceKey)) &&
+            descriptor.ServiceType.IsGenericType &&
+            !descriptor.ServiceType.IsGenericTypeDefinition &&
+            descriptor.ServiceType.GetGenericTypeDefinition() == openGenericDefinition).ToList();
     }
 
     private static InvalidOperationException UnknowableDependency(Type handlerType, Type dependencyType)
@@ -431,11 +450,22 @@ internal static class MediatorRegistrationValidator
                     $"Implementation '{implementationType.FullName}' does not implement service '{descriptor.ServiceType.FullName}'.");
             }
 
-            if (!implementationType.IsValueType &&
-                implementationType.GetConstructors(BindingFlags.Instance | BindingFlags.Public).Length == 0)
+            var publicCtors = implementationType.GetConstructors(BindingFlags.Instance | BindingFlags.Public);
+            if (publicCtors.Length == 0)
             {
                 throw new InvalidOperationException(
                     $"Handler or behavior implementation '{implementationType.FullName}' must expose a public constructor.");
+            }
+
+            // Value types (with an explicit public constructor) and classes with multiple public
+            // constructors (without [ActivatorUtilitiesConstructor]) are valid in Microsoft DI,
+            // whereas ActivatorUtilities.CreateFactory(type, Type.EmptyTypes) rejects both
+            // (it does not box value-type return expressions and cannot disambiguate multi-ctor types).
+            if (implementationType.IsValueType ||
+                (publicCtors.Length > 1 &&
+                 !publicCtors.Any(static c => c.IsDefined(typeof(ActivatorUtilitiesConstructorAttribute), inherit: false))))
+            {
+                continue;
             }
 
             try

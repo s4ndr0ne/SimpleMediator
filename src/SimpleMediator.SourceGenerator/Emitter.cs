@@ -71,9 +71,43 @@ internal static class Emitter
         builder.AppendLine("{");
         builder.AppendLine("    internal static partial class SimpleMediatorGeneratedExtensions");
         builder.AppendLine("    {");
-        builder.Append("        static partial void PopulateCore(").Append(Registry).AppendLine(" registry)");
+        builder.AppendLine("        static partial void PopulateCore(" + Registry + " registry)");
         builder.AppendLine("        {");
 
+        if (model.ExportedModuleName is not null)
+        {
+            Line(builder, "global::SimpleMediator.SimpleMediatorGeneratedModule_" + model.ExportedModuleName + ".Populate(registry);");
+            builder.AppendLine("        }");
+            builder.AppendLine("    }");
+            builder.AppendLine();
+            builder.Append("    ").AppendLine(GeneratedCodeAttribute);
+            builder.AppendLine("    [global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]");
+            builder.Append("    public static class SimpleMediatorGeneratedModule_").AppendLine(model.ExportedModuleName);
+            builder.AppendLine("    {");
+            builder.Append("        public static void Populate(").Append(Registry).AppendLine(" registry)");
+            builder.AppendLine("        {");
+            builder.AppendLine("            if (registry == null)");
+            builder.AppendLine("            {");
+            builder.AppendLine("                throw new global::System.ArgumentNullException(nameof(registry));");
+            builder.AppendLine("            }");
+            builder.AppendLine();
+            AppendRegistryCalls(builder, model);
+            builder.AppendLine("        }");
+            builder.AppendLine("    }");
+        }
+        else
+        {
+            AppendRegistryCalls(builder, model);
+            builder.AppendLine("        }");
+            builder.AppendLine("    }");
+        }
+
+        builder.AppendLine("}");
+        return builder.ToString();
+    }
+
+    private static void AppendRegistryCalls(StringBuilder builder, RegistrationModel model)
+    {
         foreach (var assembly in model.Assemblies)
         {
             Line(builder, "registry.AddAssembly(" + assembly + ");");
@@ -108,39 +142,6 @@ internal static class Emitter
         {
             Line(builder, chainedCall + "(registry);");
         }
-
-        builder.AppendLine("        }");
-        builder.AppendLine("    }");
-
-        if (model.ExportedModuleName is not null)
-        {
-            builder.AppendLine();
-            builder.Append("    ").AppendLine(GeneratedCodeAttribute);
-            builder.AppendLine("    [global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]");
-            builder.Append("    public static class SimpleMediatorGeneratedModule_").AppendLine(model.ExportedModuleName);
-            builder.AppendLine("    {");
-            builder.Append("        public static void Populate(").Append(Registry).AppendLine(" registry)");
-            builder.AppendLine("        {");
-            builder.AppendLine("            if (registry == null)");
-            builder.AppendLine("            {");
-            builder.AppendLine("                throw new global::System.ArgumentNullException(nameof(registry));");
-            builder.AppendLine("            }");
-            builder.AppendLine();
-            builder.AppendLine("            SimpleMediatorGeneratedExtensions.PopulateModule(registry);");
-            builder.AppendLine("        }");
-            builder.AppendLine("    }");
-            builder.AppendLine();
-            builder.AppendLine("    internal static partial class SimpleMediatorGeneratedExtensions");
-            builder.AppendLine("    {");
-            builder.Append("        internal static void PopulateModule(").Append(Registry).AppendLine(" registry)");
-            builder.AppendLine("        {");
-            builder.AppendLine("            PopulateCore(registry);");
-            builder.AppendLine("        }");
-            builder.AppendLine("    }");
-        }
-
-        builder.AppendLine("}");
-        return builder.ToString();
     }
 
     private static void Line(StringBuilder builder, string statement)

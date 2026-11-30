@@ -635,6 +635,58 @@ public sealed class GeneratorDriverTests
     }
 
     [Fact]
+    public void Multiple_closed_handlers_with_distinct_private_requests_each_report_SMG002_with_accurate_reason()
+    {
+        const string Source = Composition + """
+            public class OuterA
+            {
+                private sealed class PrivateReqA : IRequest<string> { }
+                internal sealed class HandlerA : IRequestHandler<PrivateReqA, string>
+                {
+                    public Task<string> Handle(PrivateReqA request, CancellationToken ct) => Task.FromResult("a");
+                }
+            }
+
+            public class OuterB
+            {
+                private sealed class PrivateReqB : IRequest<int> { }
+                internal sealed class HandlerB : IRequestHandler<PrivateReqB, int>
+                {
+                    public Task<int> Handle(PrivateReqB request, CancellationToken ct) => Task.FromResult(1);
+                }
+            }
+            """;
+
+        var result = Run(Source);
+        var smg002 = result.GeneratorDiagnostics.Where(d => d.Id == "SMG002").ToArray();
+
+        Assert.Equal(2, smg002.Length);
+        Assert.All(smg002, d => Assert.Contains("private", d.GetMessage(), StringComparison.OrdinalIgnoreCase));
+        Assert.Empty(result.CompilationErrors);
+    }
+
+    [Fact]
+    public void Open_generic_handler_with_hardcoded_private_response_does_not_emit_CS0122()
+    {
+        const string Source = Composition + """
+            public class Outer
+            {
+                private sealed class Secret { }
+                internal sealed class Req : IRequest<Secret> { }
+                internal sealed class OpenHandler<TReq> : IRequestHandler<TReq, Secret>
+                    where TReq : IRequest<Secret>
+                {
+                    public Task<Secret> Handle(TReq request, CancellationToken ct) => Task.FromResult(new Secret());
+                }
+            }
+            """;
+
+        var result = Run(Source);
+
+        Assert.Empty(result.CompilationErrors);
+    }
+
+    [Fact]
     public void Open_generic_constraint_with_nested_type_in_generic_outer_does_not_throw()
     {
         const string Source = Composition + """
@@ -643,19 +695,22 @@ public sealed class GeneratorDriverTests
                 public class Inner { }
             }
 
-            public sealed class ConcreteInner : Outer<string>.Inner { }
-            public sealed class WrappedReq<T> : IRequest<string> where T : Outer<string>.Inner { }
+            public sealed class MyReq : IRequest<Outer<MyReq>.Inner> { }
 
-            public sealed class GenericHandler<TReq, TArg> : IRequestHandler<TReq, string>
-                where TReq : IRequest<string>
-                where TArg : Outer<TReq>.Inner
+            public sealed class GenericHandler<TReq, TRes> : IRequestHandler<TReq, TRes>
+                where TReq : IRequest<TRes>
+                where TRes : Outer<TReq>.Inner, new()
             {
-                public Task<string> Handle(TReq request, CancellationToken ct) => Task.FromResult("ok");
+                public Task<TRes> Handle(TReq request, CancellationToken ct) => Task.FromResult(new TRes());
             }
             """;
 
         var result = Run(Source);
 
         Assert.Empty(result.CompilationErrors);
+        Assert.Contains(
+            "GenericHandler<global::MyReq, global::Outer<global::MyReq>.Inner>",
+            result.Registrations,
+            StringComparison.Ordinal);
     }
 }

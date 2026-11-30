@@ -322,7 +322,7 @@ public sealed class ValueTaskRegressionTests
     public async Task OpenGenericLifetimeStore_is_single_flight_per_key_and_disposes_orphan_on_concurrent_dispose()
     {
         using var store = new OpenGenericScopedLifetimeStore();
-        var key = (typeof(VtEchoHandler<int>), typeof(VtEchoRequest<int>), typeof(int));
+        var key = (typeof(IRequestHandler<,>), typeof(VtEchoHandler<int>), typeof(VtEchoRequest<int>), typeof(int));
         using var entered = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
         var factoryCalls = 0;
