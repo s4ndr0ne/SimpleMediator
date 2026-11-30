@@ -17,7 +17,8 @@ jobs:
 
     strategy:
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        # macOS is disabled: it only duplicated the Linux run while consuming the scarce minutes.
+        os: [ ubuntu-latest, windows-latest ]
 
     runs-on: ${{ matrix.os }}
 
@@ -35,8 +36,8 @@ jobs:
       run: dotnet restore -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=low -warnaserror:NU1901,NU1902,NU1903,NU1904
     - name: Build
       run: dotnet build --configuration Release --no-restore
-    # Coverage is collected and gated on a single OS so the numbers are deterministic; the other
-    # matrix legs still run the full test suite.
+    # Coverage is collected and gated on a single OS so the numbers are deterministic; the Windows
+    # leg still runs the full test suite.
     - name: Test
       if: matrix.os != 'ubuntu-latest'
       run: dotnet test --configuration Release --no-build --verbosity normal
