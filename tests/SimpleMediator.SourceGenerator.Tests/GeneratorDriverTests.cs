@@ -598,7 +598,8 @@ public sealed class GeneratorDriverTests
                 private sealed class PrivateReq : IRequest<string> { }
                 internal sealed class Handler : IRequestHandler<PrivateReq, string>
                 {
-                    public Task<string> Handle(PrivateReq request, CancellationToken ct) => Task.FromResult("ok");
+                    Task<string> IRequestHandler<PrivateReq, string>.Handle(PrivateReq request, CancellationToken ct)
+                        => Task.FromResult("ok");
                 }
             }
             """;
@@ -623,7 +624,8 @@ public sealed class GeneratorDriverTests
                 private sealed class Secret { }
                 internal sealed class Handler : IRequestHandler<Outer<Secret>.Inner, string>
                 {
-                    public Task<string> Handle(Outer<Secret>.Inner request, CancellationToken ct) => Task.FromResult("ok");
+                    Task<string> IRequestHandler<Outer<Secret>.Inner, string>.Handle(Outer<Secret>.Inner request, CancellationToken ct)
+                        => Task.FromResult("ok");
                 }
             }
             """;
@@ -643,7 +645,8 @@ public sealed class GeneratorDriverTests
                 private sealed class PrivateReqA : IRequest<string> { }
                 internal sealed class HandlerA : IRequestHandler<PrivateReqA, string>
                 {
-                    public Task<string> Handle(PrivateReqA request, CancellationToken ct) => Task.FromResult("a");
+                    Task<string> IRequestHandler<PrivateReqA, string>.Handle(PrivateReqA request, CancellationToken ct)
+                        => Task.FromResult("a");
                 }
             }
 
@@ -652,7 +655,8 @@ public sealed class GeneratorDriverTests
                 private sealed class PrivateReqB : IRequest<int> { }
                 internal sealed class HandlerB : IRequestHandler<PrivateReqB, int>
                 {
-                    public Task<int> Handle(PrivateReqB request, CancellationToken ct) => Task.FromResult(1);
+                    Task<int> IRequestHandler<PrivateReqB, int>.Handle(PrivateReqB request, CancellationToken ct)
+                        => Task.FromResult(1);
                 }
             }
             """;
@@ -673,10 +677,11 @@ public sealed class GeneratorDriverTests
             {
                 private sealed class Secret { }
                 internal sealed class Req : IRequest<Secret> { }
-                internal sealed class OpenHandler<TReq> : IRequestHandler<TReq, Secret>
+                private sealed class OpenHandler<TReq> : IRequestHandler<TReq, Secret>
                     where TReq : IRequest<Secret>
                 {
-                    public Task<Secret> Handle(TReq request, CancellationToken ct) => Task.FromResult(new Secret());
+                    Task<Secret> IRequestHandler<TReq, Secret>.Handle(TReq request, CancellationToken ct)
+                        => Task.FromResult(new Secret());
                 }
             }
             """;

@@ -133,8 +133,11 @@ internal sealed class OutboxDispatcherService(
 
         // 0 = queued, 1 = dispatching, 2 = lease lost while queued
         var leaseStates = new int[messages.Count];
+        var leaseGates = Enumerable.Range(0, messages.Count)
+            .Select(static _ => new SemaphoreSlim(1, 1))
+            .ToArray();
         using var queueHeartbeatStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var queueHeartbeat = RenewQueuedLeasesAsync(messages, leaseStates, queueHeartbeatStop.Token);
+        var queueHeartbeat = RenewQueuedLeasesAsync(messages, leaseStates, leaseGates, queueHeartbeatStop.Token);
         var setupFailed = 0;
 
         try
@@ -145,7 +148,22 @@ internal sealed class OutboxDispatcherService(
                 for (var i = 0; i < messages.Count; i++)
                 {
                     stoppingToken.ThrowIfCancellationRequested();
-                    if (Interlocked.CompareExchange(ref leaseStates[i], 1, 0) != 0)
+                    await leaseGates[i].WaitAsync(stoppingToken).ConfigureAwait(false);
+                    var shouldDispatch = false;
+                    try
+                    {
+                        if (Volatile.Read(ref leaseStates[i]) == 0)
+                        {
+                            Volatile.Write(ref leaseStates[i], 1);
+                            shouldDispatch = true;
+                        }
+                    }
+                    finally
+                    {
+                        leaseGates[i].Release();
+                    }
+
+                    if (!shouldDispatch)
                     {
                         continue;
                     }
@@ -169,7 +187,22 @@ internal sealed class OutboxDispatcherService(
                     parallelOptions,
                     async (index, ct) =>
                     {
-                        if (Interlocked.CompareExchange(ref leaseStates[index], 1, 0) != 0)
+                        await leaseGates[index].WaitAsync(ct).ConfigureAwait(false);
+                        var shouldDispatch = false;
+                        try
+                        {
+                            if (Volatile.Read(ref leaseStates[index]) == 0)
+                            {
+                                Volatile.Write(ref leaseStates[index], 1);
+                                shouldDispatch = true;
+                            }
+                        }
+                        finally
+                        {
+                            leaseGates[index].Release();
+                        }
+
+                        if (!shouldDispatch)
                         {
                             return;
                         }
@@ -184,7 +217,17 @@ internal sealed class OutboxDispatcherService(
         finally
         {
             await queueHeartbeatStop.CancelAsync().ConfigureAwait(false);
-            await queueHeartbeat.ConfigureAwait(false);
+            try
+            {
+                await queueHeartbeat.ConfigureAwait(false);
+            }
+            finally
+            {
+                foreach (var leaseGate in leaseGates)
+                {
+                    leaseGate.Dispose();
+                }
+            }
         }
 
         return Volatile.Read(ref setupFailed) == 0;
@@ -193,6 +236,7 @@ internal sealed class OutboxDispatcherService(
     private async Task RenewQueuedLeasesAsync(
         IReadOnlyList<OutboxLease> messages,
         int[] leaseStates,
+        SemaphoreSlim[] leaseGates,
         CancellationToken heartbeatToken)
     {
         while (true)
@@ -222,20 +266,29 @@ internal sealed class OutboxDispatcherService(
                     var store = scope.ServiceProvider.GetRequiredService<IOutboxStore>();
                     for (var i = 0; i < messages.Count; i++)
                     {
-                        if (Volatile.Read(ref leaseStates[i]) != 0)
+                        await leaseGates[i].WaitAsync(heartbeatToken).ConfigureAwait(false);
+                        try
                         {
-                            continue;
-                        }
+                            if (Volatile.Read(ref leaseStates[i]) != 0)
+                            {
+                                continue;
+                            }
 
-                        var lease = messages[i];
-                        var renewed = await store.RenewLeaseAsync(
-                            lease,
-                            _timeProvider.GetUtcNow(),
-                            _options.LeaseDuration,
-                            heartbeatToken).ConfigureAwait(false);
-                        if (!renewed && Interlocked.CompareExchange(ref leaseStates[i], 2, 0) == 0)
+                            var lease = messages[i];
+                            var renewed = await store.RenewLeaseAsync(
+                                lease,
+                                _timeProvider.GetUtcNow(),
+                                _options.LeaseDuration,
+                                heartbeatToken).ConfigureAwait(false);
+                            if (!renewed)
+                            {
+                                Volatile.Write(ref leaseStates[i], 2);
+                                OutboxLog.LeaseLost(_logger, lease.Message.Id);
+                            }
+                        }
+                        finally
                         {
-                            OutboxLog.LeaseLost(_logger, lease.Message.Id);
+                            leaseGates[i].Release();
                         }
                     }
                 }
@@ -248,9 +301,18 @@ internal sealed class OutboxDispatcherService(
             {
                 for (var i = 0; i < messages.Count; i++)
                 {
-                    if (Interlocked.CompareExchange(ref leaseStates[i], 2, 0) == 0)
+                    await leaseGates[i].WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    try
                     {
-                        OutboxLog.LeaseRenewalFailed(_logger, exception, messages[i].Message.Id);
+                        if (Volatile.Read(ref leaseStates[i]) == 0)
+                        {
+                            Volatile.Write(ref leaseStates[i], 2);
+                            OutboxLog.LeaseRenewalFailed(_logger, exception, messages[i].Message.Id);
+                        }
+                    }
+                    finally
+                    {
+                        leaseGates[i].Release();
                     }
                 }
 

@@ -345,6 +345,48 @@ public sealed class OutboxTests
     }
 
     [Fact]
+    public async Task Worker_does_not_dispatch_a_lease_while_its_queued_renewal_is_in_flight()
+    {
+        var firstMessage = new OutboxMessage(Guid.NewGuid(), nameof(SampleNotification), "first", DateTimeOffset.UtcNow);
+        var secondMessage = new OutboxMessage(Guid.NewGuid(), nameof(SampleNotification), "second", DateTimeOffset.UtcNow);
+        var store = new QueuedLeaseRenewalOutboxStore(firstMessage, secondMessage);
+        var publisher = new QueuedLeaseRenewalPublisher(store);
+        var services = new ServiceCollection();
+        services.AddSingleton<IOutboxStore>(store);
+        services.AddSingleton<IOutboxSerializer, TestOutboxSerializer>();
+        services.AddSingleton<IPublisher>(publisher);
+        services.AddSimpleMediatorOutbox(options =>
+        {
+            options.BatchSize = 2;
+            options.ClaimFullBatch = true;
+            options.MaxDegreeOfParallelism = 1;
+            options.PollingInterval = TimeSpan.FromHours(1);
+            options.LeaseRenewalInterval = TimeSpan.FromMilliseconds(20);
+        });
+        using var provider = services.BuildServiceProvider();
+
+        var worker = provider.GetServices<IHostedService>().Single();
+        await worker.StartAsync(CancellationToken.None);
+
+        try
+        {
+            await store.SecondLeaseRenewalStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await store.FirstMessageProcessed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(publisher.SecondMessagePublished.Task.IsCompleted);
+
+            store.ReleaseSecondLeaseRenewal.TrySetResult();
+            await store.NextClaimObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.False(publisher.SecondMessagePublished.Task.IsCompleted);
+        }
+        finally
+        {
+            store.ReleaseSecondLeaseRenewal.TrySetResult();
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
     public async Task EnqueueAsync_wakes_sleeping_worker_immediately_via_OutboxSignal()
     {
         var store = new DynamicOutboxStore();
@@ -377,6 +419,90 @@ public sealed class OutboxTests
         {
             await worker.StopAsync(CancellationToken.None);
         }
+    }
+
+    private sealed class QueuedLeaseRenewalOutboxStore(OutboxMessage first, OutboxMessage second) : IOutboxStore
+    {
+        private readonly OutboxLease[] _leases = [new(first, Guid.NewGuid()), new(second, Guid.NewGuid())];
+        private int _claimed;
+
+        public TaskCompletionSource SecondLeaseRenewalStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseSecondLeaseRenewal { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource FirstMessageProcessed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource NextClaimObserved { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task EnqueueAsync(OutboxMessage message, CancellationToken cancellationToken = default)
+            => Task.CompletedTask;
+
+        public Task<IReadOnlyList<OutboxLease>> ClaimBatchAsync(
+            int batchSize,
+            DateTimeOffset nowUtc,
+            TimeSpan leaseDuration,
+            CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref _claimed, 1) == 0)
+            {
+                return Task.FromResult<IReadOnlyList<OutboxLease>>(_leases);
+            }
+
+            NextClaimObserved.TrySetResult();
+            return Task.FromResult<IReadOnlyList<OutboxLease>>([]);
+        }
+
+        public async Task<bool> RenewLeaseAsync(
+            OutboxLease lease,
+            DateTimeOffset nowUtc,
+            TimeSpan leaseDuration,
+            CancellationToken cancellationToken = default)
+        {
+            if (lease.Message.Id != _leases[1].Message.Id)
+            {
+                return true;
+            }
+
+            SecondLeaseRenewalStarted.TrySetResult();
+            await ReleaseSecondLeaseRenewal.Task.WaitAsync(cancellationToken);
+            return false;
+        }
+
+        public Task<bool> MarkProcessedAsync(
+            OutboxLease lease,
+            DateTimeOffset processedAtUtc,
+            CancellationToken cancellationToken = default)
+        {
+            if (lease.Message.Id == _leases[0].Message.Id)
+            {
+                FirstMessageProcessed.TrySetResult();
+            }
+
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> MarkFailedAsync(
+            OutboxLease lease,
+            DateTimeOffset retryAtUtc,
+            string error,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(true);
+    }
+
+    private sealed class QueuedLeaseRenewalPublisher(QueuedLeaseRenewalOutboxStore store) : IPublisher
+    {
+        public async Task Publish<TNotification>(TNotification notification, CancellationToken cancellationToken = default)
+            where TNotification : INotification
+        {
+            var sample = Assert.IsType<SampleNotification>(notification);
+            if (sample.Value == "first")
+            {
+                await store.SecondLeaseRenewalStarted.Task.WaitAsync(cancellationToken);
+            }
+            else
+            {
+                SecondMessagePublished.TrySetResult();
+            }
+        }
+
+        public TaskCompletionSource SecondMessagePublished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private sealed class DynamicOutboxStore : IOutboxStore
