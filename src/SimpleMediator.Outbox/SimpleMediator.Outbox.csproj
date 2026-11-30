@@ -8,6 +8,8 @@
     <PackageTags>mediator, outbox, messaging, transactional-outbox</PackageTags>
     <IsAotCompatible>true</IsAotCompatible>
     <EnablePackageValidation>true</EnablePackageValidation>
+    <!-- Last version published to nuget.org: API/behaviour changes against it fail the pack. -->
+    <PackageValidationBaselineVersion>4.3.0</PackageValidationBaselineVersion>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>

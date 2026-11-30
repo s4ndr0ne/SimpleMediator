@@ -1,12 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <RunSettings>
+  <!--
+    Coverage is collected per test project, so a single Threshold here would be evaluated
+    independently for each run (e.g. the Outbox tests barely touch the core assembly).
+    Thresholds are therefore enforced once, per assembly, by eng/check-coverage.ps1 after all
+    cobertura reports are merged.
+  -->
   <DataCollectionRunSettings>
     <DataCollectors>
       <DataCollector friendlyName="XPlat code coverage">
         <Configuration>
-          <Include>[SimpleMediator]*</Include>
-          <Threshold>80</Threshold>
-          <ThresholdType>line</ThresholdType>
+          <!-- Only shipped assemblies. Note: [SimpleMediator*]* would also match the test
+               assemblies (SimpleMediator.Tests, SimpleMediator.SafetyTests, ...). -->
+          <Include>[SimpleMediator]*,[SimpleMediator.Outbox]*,[SimpleMediator.SourceGenerator]*</Include>
+          <!-- Compiler-emitted plumbing that carries no product logic. -->
+          <Exclude>[SimpleMediator*]*.EmbeddedAttribute,[SimpleMediator*]*.NullableAttribute,[SimpleMediator*]*.RefSafetyRulesAttribute</Exclude>
+          <SingleHit>false</SingleHit>
+          <UseSourceLink>true</UseSourceLink>
         </Configuration>
       </DataCollector>
     </DataCollectors>

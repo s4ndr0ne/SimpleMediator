@@ -49,7 +49,11 @@ jobs:
         run: dotnet build --configuration Release --no-restore -p:Version=${{ steps.version.outputs.package_version }}
       
       - name: Test
-        run: dotnet test ${{ env.SOLUTION_PATH }} -c Release --no-build --verbosity normal
+        run: dotnet test ${{ env.SOLUTION_PATH }} -c Release --no-build --verbosity normal --collect:"XPlat Code Coverage" --settings coverlet.runsettings --results-directory artifacts/coverage
+
+      - name: Check coverage thresholds
+        shell: pwsh
+        run: ./eng/check-coverage.ps1 -ResultsDirectory artifacts/coverage
 
       - name: Pack
         run: dotnet pack ${{ env.SOLUTION_PATH }} --configuration Release --no-build -p:Version=${{ steps.version.outputs.package_version }} -p:PackageVersion=${{ steps.version.outputs.package_version }} -o ./artifacts

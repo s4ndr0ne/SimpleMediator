@@ -36,7 +36,17 @@ jobs:
     - name: Build
       run: dotnet build --no-restore
     - name: Test
-      run: dotnet test --no-build --verbosity normal --collect:"XPlat Code Coverage" --settings coverlet.runsettings
+      run: dotnet test --no-build --verbosity normal --collect:"XPlat Code Coverage" --settings coverlet.runsettings --results-directory artifacts/coverage --logger trx
+    - name: Check coverage thresholds
+      shell: pwsh
+      run: ./eng/check-coverage.ps1 -ResultsDirectory artifacts/coverage
+    - name: Upload test and coverage results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-results-${{ matrix.os }}
+        path: artifacts/coverage
+        if-no-files-found: warn
 
   package-smoke:
     needs: build

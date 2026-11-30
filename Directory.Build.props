@@ -38,6 +38,8 @@
   <PropertyGroup Condition="'$(MSBuildProjectName)' == 'SimpleMediator'">
     <PackageId>s4ndr0ne.SimpleMediator</PackageId>
     <EnablePackageValidation>true</EnablePackageValidation>
+    <!-- Last version published to nuget.org: API/behaviour changes against it fail the pack. -->
+    <PackageValidationBaselineVersion>4.3.0</PackageValidationBaselineVersion>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
