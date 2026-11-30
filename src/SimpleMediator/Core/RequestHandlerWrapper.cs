@@ -49,10 +49,7 @@ internal sealed class RequestHandlerWrapperImpl<TRequest, TResponse> : RequestHa
 #if !NETSTANDARD2_0
         if (configuration is { EnableTelemetry: true } && SimpleMediatorDiagnostics.HasTelemetryListeners())
         {
-            return SimpleMediatorDiagnostics.TraceRequestAsync<TRequest, TResponse>(
-                () => Volatile.Read(ref _fastPathState) == 1
-                    ? HandleFastPath(typedRequest, serviceProvider, cancellationToken)
-                    : HandleCore(typedRequest, serviceProvider, configuration, cancellationToken));
+            return HandleWithTelemetry(typedRequest, serviceProvider, configuration, cancellationToken);
         }
 #endif
 
@@ -66,6 +63,25 @@ internal sealed class RequestHandlerWrapperImpl<TRequest, TResponse> : RequestHa
 
         return HandleCore(typedRequest, serviceProvider, configuration, cancellationToken);
     }
+
+#if !NETSTANDARD2_0
+    /// <summary>
+    /// Dispatches the request inside an <see cref="System.Diagnostics.Activity"/> and records its
+    /// duration. This lives in its own method on purpose: capturing the dispatch state in a lambda
+    /// inside <see cref="Handle"/> would hoist every local of that method into a compiler-generated
+    /// display class and allocate it on <em>every</em> dispatch, including the telemetry-free fast
+    /// path, which exists precisely to keep dispatch allocation-free.
+    /// </summary>
+    private Task<TResponse> HandleWithTelemetry(
+        TRequest typedRequest,
+        IServiceProvider serviceProvider,
+        MediatorConfiguration? configuration,
+        CancellationToken cancellationToken)
+        => SimpleMediatorDiagnostics.TraceRequestAsync<TRequest, TResponse>(
+            () => Volatile.Read(ref _fastPathState) == 1
+                ? HandleFastPath(typedRequest, serviceProvider, cancellationToken)
+                : HandleCore(typedRequest, serviceProvider, configuration, cancellationToken));
+#endif
 
     public override ValueTask<TResponse> HandleValueTask(object request, IServiceProvider serviceProvider, CancellationToken cancellationToken)
     {

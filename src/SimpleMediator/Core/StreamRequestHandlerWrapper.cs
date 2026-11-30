@@ -53,9 +53,7 @@ internal sealed class StreamRequestHandlerWrapperImpl<TRequest, TResponse> : Str
 #if !NETSTANDARD2_0
         if (configuration is { EnableTelemetry: true } && SimpleMediatorDiagnostics.HasTelemetryListeners())
         {
-            return SimpleMediatorDiagnostics.TraceStreamAsync<TRequest, TResponse>(
-                effectiveToken => ExecuteCore(typedRequest, serviceProvider, handlerLease, behaviorList, effectiveToken),
-                cancellationToken);
+            return HandleWithTelemetry(typedRequest, serviceProvider, handlerLease, behaviorList, cancellationToken);
         }
 #endif
 
@@ -69,6 +67,20 @@ internal sealed class StreamRequestHandlerWrapperImpl<TRequest, TResponse> : Str
 
         return IterateStreamAsync(typedRequest, serviceProvider, handlerLease, behaviorList, cancellationToken);
     }
+
+#if !NETSTANDARD2_0
+    // Separate method so the tracing closure is only allocated when telemetry is active; capturing
+    // the stream state in Handle would hoist its locals into a display class allocated per call.
+    private IAsyncEnumerable<TResponse> HandleWithTelemetry(
+        TRequest typedRequest,
+        IServiceProvider serviceProvider,
+        StreamRequestHandlerResolver.StreamHandlerLease<TRequest, TResponse> handlerLease,
+        IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>> behaviorList,
+        CancellationToken cancellationToken)
+        => SimpleMediatorDiagnostics.TraceStreamAsync<TRequest, TResponse>(
+            effectiveToken => ExecuteCore(typedRequest, serviceProvider, handlerLease, behaviorList, effectiveToken),
+            cancellationToken);
+#endif
 
     private IAsyncEnumerable<TResponse> ExecuteCore(
         TRequest typedRequest,

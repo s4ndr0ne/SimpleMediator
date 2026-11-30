@@ -38,13 +38,25 @@ internal class NotificationHandlerWrapperImpl<TNotification> : NotificationHandl
 #if !NETSTANDARD2_0
         if (configuration is { EnableTelemetry: true } && SimpleMediatorDiagnostics.HasTelemetryListeners())
         {
-            return SimpleMediatorDiagnostics.TraceNotificationAsync<TNotification>(
-                () => HandleCore(typed, serviceProvider, configuration, cancellationToken));
+            return HandleWithTelemetry(typed, serviceProvider, configuration, cancellationToken);
         }
 #endif
 
         return HandleCore(typed, serviceProvider, configuration, cancellationToken);
     }
+
+#if !NETSTANDARD2_0
+    // Separate method so the tracing closure is only allocated when telemetry is active: capturing
+    // the publish state in HandleTyped would hoist its locals into a display class allocated on
+    // every publish, including the untraced path.
+    private Task HandleWithTelemetry(
+        TNotification typed,
+        IServiceProvider serviceProvider,
+        MediatorConfiguration? configuration,
+        CancellationToken cancellationToken)
+        => SimpleMediatorDiagnostics.TraceNotificationAsync<TNotification>(
+            () => HandleCore(typed, serviceProvider, configuration, cancellationToken));
+#endif
 
     private Task HandleCore(
         TNotification typed,

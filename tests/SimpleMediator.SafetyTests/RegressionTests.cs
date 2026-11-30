@@ -70,6 +70,47 @@ public class RegressionTests
     }
 
     // ---------------------------------------------------------------------
+    // Single-flight must also hold in the window that follows publication: a
+    // thread that missed the resolved dictionary and only then finds the
+    // initialization Lazy already removed must not run the factory again. The
+    // re-check of the resolved dictionary inside the Lazy is what closes it.
+    // ---------------------------------------------------------------------
+    [Fact]
+    public void WrapperCache_DoesNotReRunTheFactoryAfterPublication()
+    {
+        const int Rounds = 2_000;
+        const int Racers = 4;
+        var factoryCalls = 0;
+
+        for (var round = 0; round < Rounds; round++)
+        {
+            var cache = new WrapperCache<int>();
+            var key = round;
+            var results = new object[Racers];
+            using var barrier = new Barrier(Racers);
+
+            Parallel.For(0, Racers, new ParallelOptions { MaxDegreeOfParallelism = Racers }, index =>
+            {
+                barrier.SignalAndWait();
+                results[index] = cache.GetOrAdd(key, _ =>
+                {
+                    Interlocked.Increment(ref factoryCalls);
+                    if ((key & 1) == 0)
+                    {
+                        Thread.SpinWait(50);
+                    }
+
+                    return new object();
+                });
+            });
+
+            Assert.Single(results.Distinct());
+        }
+
+        Assert.Equal(Rounds, factoryCalls);
+    }
+
+    // ---------------------------------------------------------------------
     // A null Task must be attributed to the behavior that returned it.
     // ---------------------------------------------------------------------
 
