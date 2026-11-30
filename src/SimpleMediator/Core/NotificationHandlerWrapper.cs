@@ -39,7 +39,7 @@ internal class NotificationHandlerWrapperImpl<TNotification> : NotificationHandl
         if (configuration is { EnableTelemetry: true } && SimpleMediatorDiagnostics.HasTelemetryListeners())
         {
             return SimpleMediatorDiagnostics.TraceNotificationAsync<TNotification>(
-                HandleCore(typed, serviceProvider, configuration, cancellationToken));
+                () => HandleCore(typed, serviceProvider, configuration, cancellationToken));
         }
 #endif
 

@@ -52,10 +52,12 @@ internal sealed class OutboxSignal : IOutboxSignal
 
         try
         {
-            if (await _channel.Reader.WaitToReadAsync(timeoutCts.Token).ConfigureAwait(false))
+            while (await _channel.Reader.WaitToReadAsync(timeoutCts.Token).ConfigureAwait(false))
             {
-                _ = _channel.Reader.TryRead(out _);
-                return true;
+                if (_channel.Reader.TryRead(out _))
+                {
+                    return true;
+                }
             }
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)

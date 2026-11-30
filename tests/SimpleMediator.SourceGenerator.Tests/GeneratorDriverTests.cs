@@ -588,4 +588,74 @@ public sealed class GeneratorDriverTests
             .SourceText.ToString();
         Assert.Contains("registry.AddRequest<global::Box<string>, int>();", registrations2, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Closed_handler_with_private_request_argument_reports_SMG002_and_compiles_without_CS0122()
+    {
+        const string Source = Composition + """
+            public class Outer
+            {
+                private sealed class PrivateReq : IRequest<string> { }
+                internal sealed class Handler : IRequestHandler<PrivateReq, string>
+                {
+                    public Task<string> Handle(PrivateReq request, CancellationToken ct) => Task.FromResult("ok");
+                }
+            }
+            """;
+
+        var result = Run(Source);
+
+        Assert.Contains(result.GeneratorDiagnostics, d => d.Id == "SMG002");
+        Assert.Empty(result.CompilationErrors);
+    }
+
+    [Fact]
+    public void Nested_request_in_generic_outer_with_private_type_argument_does_not_emit_CS0122()
+    {
+        const string Source = Composition + """
+            public class Outer<T>
+            {
+                public sealed class Inner : IRequest<string> { }
+            }
+
+            public class Holder
+            {
+                private sealed class Secret { }
+                internal sealed class Handler : IRequestHandler<Outer<Secret>.Inner, string>
+                {
+                    public Task<string> Handle(Outer<Secret>.Inner request, CancellationToken ct) => Task.FromResult("ok");
+                }
+            }
+            """;
+
+        var result = Run(Source);
+
+        Assert.Contains(result.GeneratorDiagnostics, d => d.Id == "SMG002");
+        Assert.Empty(result.CompilationErrors);
+    }
+
+    [Fact]
+    public void Open_generic_constraint_with_nested_type_in_generic_outer_does_not_throw()
+    {
+        const string Source = Composition + """
+            public class Outer<T>
+            {
+                public class Inner { }
+            }
+
+            public sealed class ConcreteInner : Outer<string>.Inner { }
+            public sealed class WrappedReq<T> : IRequest<string> where T : Outer<string>.Inner { }
+
+            public sealed class GenericHandler<TReq, TArg> : IRequestHandler<TReq, string>
+                where TReq : IRequest<string>
+                where TArg : Outer<TReq>.Inner
+            {
+                public Task<string> Handle(TReq request, CancellationToken ct) => Task.FromResult("ok");
+            }
+            """;
+
+        var result = Run(Source);
+
+        Assert.Empty(result.CompilationErrors);
+    }
 }

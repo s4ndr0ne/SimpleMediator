@@ -245,4 +245,51 @@ public sealed class StreamTelemetryNotificationTests
             Assert.Contains(nameof(AuditedNotification), startedActivities);
         }
     }
+
+    public sealed record SyncThrowingTelemetryRequest : IRequest<string>;
+
+    public sealed class SyncThrowingTelemetryHandler : IRequestHandler<SyncThrowingTelemetryRequest, string>
+    {
+        public Task<string> Handle(SyncThrowingTelemetryRequest request, CancellationToken cancellationToken)
+            => throw new OperationCanceledException("sync cancel");
+    }
+
+    [Fact]
+    public async Task EnableTelemetry_records_Activity_when_handler_throws_synchronously()
+    {
+        var stoppedActivities = new List<(string Name, ActivityStatusCode Status)>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == SimpleMediatorDiagnostics.ActivitySourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                lock (stoppedActivities)
+                {
+                    stoppedActivities.Add((activity.OperationName, activity.Status));
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        var services = new ServiceCollection();
+        services.AddSimpleMediator(options =>
+        {
+            options.EnableTelemetry = true;
+            options.RegisterAssembly(typeof(StreamTelemetryNotificationTests).Assembly,
+                type => type == typeof(SyncThrowingTelemetryHandler));
+        });
+
+        using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var mediator = scope.ServiceProvider.GetRequiredService<IMediator>();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            () => mediator.Send(new SyncThrowingTelemetryRequest()));
+
+        lock (stoppedActivities)
+        {
+            Assert.Contains((nameof(SyncThrowingTelemetryRequest), ActivityStatusCode.Error), stoppedActivities);
+        }
+    }
 }

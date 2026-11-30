@@ -53,14 +53,14 @@ public static class SimpleMediatorDiagnostics
         public static readonly KeyValuePair<string, object?> NotificationTypeTag = new("mediator.notification.type", FullName);
     }
 
-    internal static async Task<TResponse> TraceRequestAsync<TRequest, TResponse>(Task<TResponse> task)
+    internal static async Task<TResponse> TraceRequestAsync<TRequest, TResponse>(Func<Task<TResponse>> execute)
     {
         using var activity = ActivitySource.StartActivity(TelemetryMetadata<TRequest>.Name, ActivityKind.Internal);
         activity?.SetTag("mediator.request.type", TelemetryMetadata<TRequest>.FullName);
         var startTimestamp = Stopwatch.GetTimestamp();
         try
         {
-            var result = await task.ConfigureAwait(false);
+            var result = await execute().ConfigureAwait(false);
             activity?.SetStatus(ActivityStatusCode.Ok);
             if (RequestDuration.Enabled)
             {
@@ -104,14 +104,14 @@ public static class SimpleMediatorDiagnostics
         }
     }
 
-    internal static async Task TraceNotificationAsync<TNotification>(Task task)
+    internal static async Task TraceNotificationAsync<TNotification>(Func<Task> execute)
     {
         using var activity = ActivitySource.StartActivity(TelemetryMetadata<TNotification>.Name, ActivityKind.Internal);
         activity?.SetTag("mediator.notification.type", TelemetryMetadata<TNotification>.FullName);
         var startTimestamp = Stopwatch.GetTimestamp();
         try
         {
-            await task.ConfigureAwait(false);
+            await execute().ConfigureAwait(false);
             activity?.SetStatus(ActivityStatusCode.Ok);
             if (NotificationDuration.Enabled)
             {

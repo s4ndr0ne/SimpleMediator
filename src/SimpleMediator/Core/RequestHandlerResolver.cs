@@ -254,7 +254,7 @@ internal static class RequestHandlerResolver
             }
             else if (_inner is IAsyncDisposable asyncDisposable)
             {
-                asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                OpenGenericLifetimeStore.DisposeAsyncSync(asyncDisposable);
             }
         }
 

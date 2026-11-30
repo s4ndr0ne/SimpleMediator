@@ -616,7 +616,11 @@ internal sealed class ModelBuilder
 
                     if (!type.IsGenericType)
                     {
-                        closedRegistrations.Add((implemented, type));
+                        if (IsAccessible(implemented, report: true, location: type.Locations.FirstOrDefault(location => location.IsInSource)))
+                        {
+                            closedRegistrations.Add((implemented, type));
+                        }
+
                         continue;
                     }
 
@@ -703,7 +707,11 @@ internal sealed class ModelBuilder
 
                 if (!IsOpenDefinition(behavior))
                 {
-                    closedRegistrations.Add((implemented, behavior));
+                    if (IsAccessible(implemented, report: true, location: behavior.Locations.FirstOrDefault(location => location.IsInSource)))
+                    {
+                        closedRegistrations.Add((implemented, behavior));
+                    }
+
                     continue;
                 }
 
@@ -894,10 +902,27 @@ internal sealed class ModelBuilder
         {
             ITypeParameterSymbol parameter when bindings.TryGetValue(parameter, out var bound) => bound,
             IArrayTypeSymbol array => _compilation.CreateArrayTypeSymbol(Substitute(array.ElementType, bindings), array.Rank),
-            INamedTypeSymbol { IsGenericType: true } named =>
-                named.ConstructedFrom.Construct(named.TypeArguments.Select(argument => Substitute(argument, bindings)).ToArray()),
+            INamedTypeSymbol { IsGenericType: true } named => SubstituteNamedType(named, bindings),
             _ => type,
         };
+
+    private INamedTypeSymbol SubstituteNamedType(INamedTypeSymbol named, Dictionary<ITypeParameterSymbol, ITypeSymbol> bindings)
+    {
+        var target = named.ConstructedFrom;
+        if (named.ContainingType is { IsGenericType: true } containingType)
+        {
+            var substitutedContaining = SubstituteNamedType(containingType, bindings);
+            var nested = substitutedContaining.GetTypeMembers(named.Name, named.Arity).FirstOrDefault();
+            if (nested is not null)
+            {
+                target = nested;
+            }
+        }
+
+        return named.TypeArguments.Length > 0
+            ? target.Construct(named.TypeArguments.Select(argument => Substitute(argument, bindings)).ToArray())
+            : target;
+    }
 
     private bool IsAccessible(ITypeSymbol type, bool report, Location? location = null)
     {
@@ -950,7 +975,8 @@ internal sealed class ModelBuilder
                 !named.IsAnonymousType &&
                 !IsFileLocal(named) &&
                 _compilation.IsSymbolAccessibleWithin(named.OriginalDefinition, _compilation.Assembly) &&
-                named.TypeArguments.All(IsAccessibleCore),
+                named.TypeArguments.All(IsAccessibleCore) &&
+                (named.ContainingType is null || IsAccessibleCore(named.ContainingType)),
             _ => false,
         };
 

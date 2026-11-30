@@ -12,6 +12,7 @@ internal sealed class BoundedFactoryCache<TKey, [DynamicallyAccessedMembers(Dyna
     // Recency order for eviction: nodes are moved to the tail on use (see Touch), so the head is
     // always the least recently used entry.
     private readonly LinkedList<TKey> _order = new();
+    private LinkedListNode<TKey>? _lastNode;
     private readonly int _capacity;
     private readonly object _evictionGate = new();
 
@@ -61,8 +62,10 @@ internal sealed class BoundedFactoryCache<TKey, [DynamicallyAccessedMembers(Dyna
             {
                 entry = new CacheEntry(
                     new Lazy<TValue>(() => factory(key), LazyThreadSafetyMode.ExecutionAndPublication));
+                var node = _order.AddLast(key);
+                Volatile.Write(ref entry.Node, node);
+                Volatile.Write(ref _lastNode, node);
                 _ = _entries.TryAdd(key, entry);
-                entry.Node = _order.AddLast(key);
                 TrimToCapacity();
             }
         }
@@ -77,7 +80,7 @@ internal sealed class BoundedFactoryCache<TKey, [DynamicallyAccessedMembers(Dyna
     // entry keeps its current position, which only makes eviction slightly more conservative.
     private void Touch(CacheEntry entry)
     {
-        if (ReferenceEquals(_order.Last, entry.Node))
+        if (ReferenceEquals(Volatile.Read(ref _lastNode), Volatile.Read(ref entry.Node)))
         {
             return;
         }
@@ -97,6 +100,7 @@ internal sealed class BoundedFactoryCache<TKey, [DynamicallyAccessedMembers(Dyna
             {
                 _order.Remove(node);
                 _order.AddLast(node);
+                Volatile.Write(ref _lastNode, node);
             }
         }
         finally
@@ -112,6 +116,7 @@ internal sealed class BoundedFactoryCache<TKey, [DynamicallyAccessedMembers(Dyna
             var oldestNode = _order.First;
             if (oldestNode is null)
             {
+                Volatile.Write(ref _lastNode, null);
                 return;
             }
 
@@ -121,9 +126,11 @@ internal sealed class BoundedFactoryCache<TKey, [DynamicallyAccessedMembers(Dyna
                 ReferenceEquals(entry.Node, oldestNode))
             {
                 _ = _entries.TryRemove(oldestNode.Value, out _);
-                entry.Node = null;
+                Volatile.Write(ref entry.Node, null);
             }
         }
+
+        Volatile.Write(ref _lastNode, _order.Last);
     }
 
     private TValue GetValueAndRemoveIfFaulted(TKey key, CacheEntry entry)
@@ -145,7 +152,8 @@ internal sealed class BoundedFactoryCache<TKey, [DynamicallyAccessedMembers(Dyna
                     if (entry.Node is { } node)
                     {
                         _order.Remove(node);
-                        entry.Node = null;
+                        Volatile.Write(ref entry.Node, null);
+                        Volatile.Write(ref _lastNode, _order.Last);
                     }
                 }
             }
@@ -160,6 +168,6 @@ internal sealed class BoundedFactoryCache<TKey, [DynamicallyAccessedMembers(Dyna
 
         public Lazy<TValue> Value { get; }
 
-        public LinkedListNode<TKey>? Node { get; set; }
+        public LinkedListNode<TKey>? Node;
     }
 }

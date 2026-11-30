@@ -45,6 +45,17 @@ public sealed class OutboxTests
         Assert.Equal(TimeSpan.FromSeconds(20), options.LeaseRenewalInterval);
         Assert.Equal(TimeSpan.FromSeconds(10), options.RetryDelay);
         Assert.Single(provider.GetServices<IHostedService>());
+        Assert.Single(provider.GetServices<IValidateOptions<OutboxOptions>>());
+    }
+
+    [Fact]
+    public void AddSimpleMediatorOutbox_rejects_polling_interval_exceeding_timer_limit()
+    {
+        var services = new ServiceCollection();
+        services.AddSimpleMediatorOutbox(options => options.PollingInterval = TimeSpan.MaxValue);
+        using var provider = services.BuildServiceProvider();
+
+        Assert.Throws<OptionsValidationException>(() => provider.GetRequiredService<OutboxOptions>());
     }
 
     [Fact]

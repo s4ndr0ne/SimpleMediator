@@ -38,58 +38,66 @@ internal sealed class StreamRequestHandlerWrapperImpl<TRequest, TResponse> : Str
             configuration,
             ref _handlerResolutionState);
 
-        IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>> behaviorList = Array.Empty<IStreamPipelineBehavior<TRequest, TResponse>>();
-        if (_behaviorState != 1)
+        try
         {
-            var behaviors = serviceProvider.GetServices<IStreamPipelineBehavior<TRequest, TResponse>>();
-            behaviorList = behaviors as IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>>
-                           ?? behaviors.ToArray();
-            if (_behaviorState == 0)
+            IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>> behaviorList = Array.Empty<IStreamPipelineBehavior<TRequest, TResponse>>();
+            if (_behaviorState != 1)
             {
-                _behaviorState = behaviorList.Count == 0 ? 1 : 2;
+                var behaviors = serviceProvider.GetServices<IStreamPipelineBehavior<TRequest, TResponse>>();
+                behaviorList = behaviors as IReadOnlyList<IStreamPipelineBehavior<TRequest, TResponse>>
+                               ?? behaviors.ToArray();
+                if (_behaviorState == 0)
+                {
+                    _behaviorState = behaviorList.Count == 0 ? 1 : 2;
+                }
             }
-        }
 
-        if (behaviorList.Count == 0 && !handlerLease.HasOwnedInstance)
-        {
-            return handlerLease.Handler.Handle(typedRequest, cancellationToken)
-                   ?? throw NullStreamException(handlerLease.Handler);
-        }
-
-        StreamHandlerDelegate<TResponse> handlerDelegate = () =>
-            handlerLease.Handler.Handle(typedRequest, cancellationToken)
-            ?? throw NullStreamException(handlerLease.Handler);
-
-        var aggregate = handlerDelegate;
-        if (behaviorList.Count > 0)
-        {
-            var order = _behaviorOrder.GetStreamOrder(behaviorList);
-            if (!handlerLease.HasOwnedInstance)
+            if (behaviorList.Count == 0 && !handlerLease.HasOwnedInstance)
             {
-                var lastIndex = order.Length - 1;
-                for (var index = 0; index < lastIndex; index++)
+                return handlerLease.Handler.Handle(typedRequest, cancellationToken)
+                       ?? throw NullStreamException(handlerLease.Handler);
+            }
+
+            StreamHandlerDelegate<TResponse> handlerDelegate = () =>
+                handlerLease.Handler.Handle(typedRequest, cancellationToken)
+                ?? throw NullStreamException(handlerLease.Handler);
+
+            var aggregate = handlerDelegate;
+            if (behaviorList.Count > 0)
+            {
+                var order = _behaviorOrder.GetStreamOrder(behaviorList);
+                if (!handlerLease.HasOwnedInstance)
+                {
+                    var lastIndex = order.Length - 1;
+                    for (var index = 0; index < lastIndex; index++)
+                    {
+                        var behavior = behaviorList[order[index]];
+                        var next = aggregate;
+                        aggregate = () => behavior.Handle(typedRequest, next, cancellationToken)
+                                          ?? throw NullStreamException(behavior);
+                    }
+
+                    var outermost = behaviorList[order[lastIndex]];
+                    return outermost.Handle(typedRequest, aggregate, cancellationToken)
+                           ?? throw NullStreamException(outermost);
+                }
+
+                for (var index = 0; index < order.Length; index++)
                 {
                     var behavior = behaviorList[order[index]];
                     var next = aggregate;
                     aggregate = () => behavior.Handle(typedRequest, next, cancellationToken)
                                       ?? throw NullStreamException(behavior);
                 }
-
-                var outermost = behaviorList[order[lastIndex]];
-                return outermost.Handle(typedRequest, aggregate, cancellationToken)
-                       ?? throw NullStreamException(outermost);
             }
 
-            for (var index = 0; index < order.Length; index++)
-            {
-                var behavior = behaviorList[order[index]];
-                var next = aggregate;
-                aggregate = () => behavior.Handle(typedRequest, next, cancellationToken)
-                                  ?? throw NullStreamException(behavior);
-            }
+            return IterateWithLeaseDisposal(aggregate, handlerLease, cancellationToken);
         }
-
-        return IterateWithLeaseDisposal(aggregate, handlerLease, cancellationToken);
+        catch
+        {
+            handlerLease.DisposeSync();
+            throw;
+        }
     }
 
     private static async IAsyncEnumerable<TResponse> IterateWithLeaseDisposal(
@@ -262,6 +270,19 @@ internal static class StreamRequestHandlerResolver
                     return default;
                 default:
                     return default;
+            }
+        }
+
+        public void DisposeSync()
+        {
+            switch (_ownedInstance)
+            {
+                case IDisposable disposable:
+                    disposable.Dispose();
+                    break;
+                case IAsyncDisposable asyncDisposable:
+                    OpenGenericLifetimeStore.DisposeAsyncSync(asyncDisposable);
+                    break;
             }
         }
     }

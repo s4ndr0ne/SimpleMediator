@@ -50,7 +50,7 @@ internal sealed class RequestHandlerWrapperImpl<TRequest, TResponse> : RequestHa
         if (configuration is { EnableTelemetry: true } && SimpleMediatorDiagnostics.HasTelemetryListeners())
         {
             return SimpleMediatorDiagnostics.TraceRequestAsync<TRequest, TResponse>(
-                Volatile.Read(ref _fastPathState) == 1
+                () => Volatile.Read(ref _fastPathState) == 1
                     ? HandleFastPath(typedRequest, serviceProvider, cancellationToken)
                     : HandleCore(typedRequest, serviceProvider, configuration, cancellationToken));
         }

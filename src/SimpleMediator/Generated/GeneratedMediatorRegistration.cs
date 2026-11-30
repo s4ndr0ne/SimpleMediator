@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using SimpleMediator.Configuration;
 using SimpleMediator.Core;
 using SimpleMediator.Infrastructure;
+using SimpleMediator.Interfaces;
 
 namespace SimpleMediator.Generated;
 
@@ -75,9 +76,9 @@ public static class GeneratedMediatorRegistration
         // Behaviors stay opt-in and ordered exactly as with the reflection-based registration: the
         // generator pre-closes every behavior it can see, and only the ones passed to AddBehavior,
         // AddStreamBehavior, or AddNotificationBehavior are registered, in registration order.
-        RegisterGeneratedBehaviors(registrationIndex, registry, options.Behaviors, options.DefaultLifetime, "AddBehavior");
-        RegisterGeneratedBehaviors(registrationIndex, registry, options.StreamBehaviors, options.DefaultLifetime, "AddStreamBehavior");
-        RegisterGeneratedBehaviors(registrationIndex, registry, options.NotificationBehaviors, options.DefaultLifetime, "AddNotificationBehavior");
+        RegisterGeneratedBehaviors(registrationIndex, registry, options.Behaviors, options.DefaultLifetime, typeof(IPipelineBehavior<,>), "AddBehavior");
+        RegisterGeneratedBehaviors(registrationIndex, registry, options.StreamBehaviors, options.DefaultLifetime, typeof(IStreamPipelineBehavior<,>), "AddStreamBehavior");
+        RegisterGeneratedBehaviors(registrationIndex, registry, options.NotificationBehaviors, options.DefaultLifetime, typeof(INotificationBehavior<>), "AddNotificationBehavior");
 
         var configuration = ServiceCollectionExtensions.MergeConfiguration(
             services,
@@ -98,6 +99,7 @@ public static class GeneratedMediatorRegistration
         GeneratedMediatorRegistry registry,
         List<Type> behaviorTypes,
         ServiceLifetime lifetime,
+        Type expectedBehaviorInterface,
         string methodName)
     {
         foreach (var behaviorType in behaviorTypes)
@@ -112,7 +114,12 @@ public static class GeneratedMediatorRegistration
 
             foreach (var behavior in behaviors)
             {
-                registrationIndex.AddBehaviorDescriptor(behavior(lifetime));
+                var descriptor = behavior(lifetime);
+                if (descriptor.ServiceType.IsGenericType &&
+                    descriptor.ServiceType.GetGenericTypeDefinition() == expectedBehaviorInterface)
+                {
+                    registrationIndex.AddBehaviorDescriptor(descriptor);
+                }
             }
         }
     }

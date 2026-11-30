@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 
 namespace SimpleMediator.Outbox;
 
@@ -26,32 +27,61 @@ public static class OutboxServiceCollectionExtensions
             builder.Configure(configure);
         }
 
-        builder.Validate(
-            static options => options.BatchSize > 0,
-            "BatchSize must be greater than zero.");
-        builder.Validate(
-            static options => options.PollingInterval > TimeSpan.Zero,
-            "PollingInterval must be greater than zero.");
-        builder.Validate(
-            static options => options.LeaseDuration > TimeSpan.Zero,
-            "LeaseDuration must be greater than zero.");
-        builder.Validate(
-            static options => options.LeaseRenewalInterval > TimeSpan.Zero
-                && options.LeaseRenewalInterval < options.LeaseDuration,
-            "LeaseRenewalInterval must be greater than zero and less than LeaseDuration.");
-        builder.Validate(
-            static options => options.RetryDelay >= TimeSpan.Zero,
-            "RetryDelay cannot be negative.");
-        builder.Validate(
-            static options => options.MaxDegreeOfParallelism > 0,
-            "MaxDegreeOfParallelism must be greater than zero.");
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>>(OutboxOptionsValidator.Instance));
 
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<IOutboxSignal, OutboxSignal>();
         services.TryAddSingleton(static provider =>
-            provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<OutboxOptions>>().Value);
+            provider.GetRequiredService<IOptions<OutboxOptions>>().Value);
         services.TryAddScoped<IOutboxPublisher, OutboxPublisher>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, OutboxDispatcherService>());
         return services;
+    }
+
+    private sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
+    {
+        public static readonly OutboxOptionsValidator Instance = new();
+        private static readonly TimeSpan MaxTimerDuration = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+
+        public ValidateOptionsResult Validate(string? name, OutboxOptions options)
+        {
+            List<string>? failures = null;
+
+            if (options.BatchSize <= 0)
+            {
+                failures = ["BatchSize must be greater than zero."];
+            }
+
+            if (options.PollingInterval <= TimeSpan.Zero || options.PollingInterval > MaxTimerDuration)
+            {
+                (failures ??= []).Add("PollingInterval must be greater than zero and not exceed the maximum timer duration.");
+            }
+
+            if (options.LeaseDuration <= TimeSpan.Zero)
+            {
+                (failures ??= []).Add("LeaseDuration must be greater than zero.");
+            }
+
+            if (options.LeaseRenewalInterval <= TimeSpan.Zero
+                || options.LeaseRenewalInterval >= options.LeaseDuration
+                || options.LeaseRenewalInterval > MaxTimerDuration)
+            {
+                (failures ??= []).Add("LeaseRenewalInterval must be greater than zero, less than LeaseDuration, and not exceed the maximum timer duration.");
+            }
+
+            if (options.RetryDelay < TimeSpan.Zero)
+            {
+                (failures ??= []).Add("RetryDelay cannot be negative.");
+            }
+
+            if (options.MaxDegreeOfParallelism <= 0)
+            {
+                (failures ??= []).Add("MaxDegreeOfParallelism must be greater than zero.");
+            }
+
+            return failures is null
+                ? ValidateOptionsResult.Success
+                : ValidateOptionsResult.Fail(failures);
+        }
     }
 }

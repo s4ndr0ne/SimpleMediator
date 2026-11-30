@@ -133,7 +133,7 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
         switch (instance)
         {
             case IAsyncDisposable asyncDisposable:
-                asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                DisposeAsyncSync(asyncDisposable);
                 break;
             case IDisposable disposable:
                 disposable.Dispose();
@@ -141,9 +141,28 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
         }
     }
 
+    internal static void DisposeAsyncSync(IAsyncDisposable asyncDisposable)
+    {
+        if (SynchronizationContext.Current is not null)
+        {
+            Task.Run(() => asyncDisposable.DisposeAsync().AsTask()).GetAwaiter().GetResult();
+            return;
+        }
+
+        var disposeTask = asyncDisposable.DisposeAsync();
+        if (disposeTask.IsCompleted)
+        {
+            disposeTask.GetAwaiter().GetResult();
+        }
+        else
+        {
+            disposeTask.AsTask().GetAwaiter().GetResult();
+        }
+    }
+
     public void Dispose()
     {
-        DisposeAsync().AsTask().GetAwaiter().GetResult();
+        DisposeAsyncSync(this);
     }
 
     public async ValueTask DisposeAsync()

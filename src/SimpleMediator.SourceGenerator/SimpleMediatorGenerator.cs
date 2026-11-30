@@ -197,6 +197,22 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
             {
                 sb.Append(':').Append(assemblySymbol.Identity);
             }
+
+            if (reference is CompilationReference compilationReference)
+            {
+                foreach (var syntaxTree in compilationReference.Compilation.SyntaxTrees)
+                {
+                    sb.Append('#').Append(syntaxTree.FilePath);
+                    var root = syntaxTree.GetRoot();
+                    foreach (var node in root.DescendantNodes())
+                    {
+                        if (IsRelevantDeclarationSyntax(node))
+                        {
+                            sb.Append(';').Append(GetDeclarationHeader(node));
+                        }
+                    }
+                }
+            }
         }
 
         return sb.ToString();
