@@ -92,6 +92,14 @@ internal sealed class ModelBuilder
         var handlers = BuildHandlers();
         var behaviors = BuildBehaviors();
 
+        // Every behavior the generator saw, whether or not it closed over a known message, so the
+        // runtime registry can tell "unknown to the generator" apart from "known but no closed form".
+        var knownBehaviorTypes = _behaviorTypes
+            .Select(RenderTypeOfOperand)
+            .Distinct()
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToList();
+
         var requests = _requests.Values
             .Where(pair => IsAccessible(pair.Request, report: true) && IsAccessible(pair.Response, report: false))
             .Select(pair => (Request: Render(pair.Request), Response: Render(pair.Response)))
@@ -125,6 +133,7 @@ internal sealed class ModelBuilder
             notifications,
             handlers,
             behaviors,
+            knownBehaviorTypes,
             _diagnostics);
     }
 
@@ -946,7 +955,7 @@ internal sealed class ModelBuilder
                 return false;
             }
 
-            if (parameter.HasConstructorConstraint && !HasPublicParameterlessConstructor(argument))
+            if (parameter.HasConstructorConstraint && !SatisfiesNewConstraint(argument))
             {
                 return false;
             }
@@ -965,11 +974,67 @@ internal sealed class ModelBuilder
         return true;
     }
 
-    private static bool HasPublicParameterlessConstructor(ITypeSymbol type)
-        => type.IsValueType ||
-           (type is INamedTypeSymbol { TypeKind: TypeKind.Class, IsAbstract: false } named &&
-            named.InstanceConstructors.Any(constructor =>
-                constructor.Parameters.Length == 0 && constructor.DeclaredAccessibility == Accessibility.Public));
+    // new() also rejects a type whose required members are not set by the chosen constructor
+    // (CS9040). A struct needs a usable parameterless constructor only when it declares required
+    // members: the emitted code cannot set them, so there is nothing to close.
+    private static bool SatisfiesNewConstraint(ITypeSymbol type)
+    {
+        if (type is not INamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Struct } named)
+        {
+            return true;
+        }
+
+        if (!HasRequiredMembers(named))
+        {
+            return HasParameterlessConstructor(type, named);
+        }
+
+        // The chosen parameterless constructor must set the required members (CS9040). A struct's
+        // implicit parameterless constructor cannot, so it never satisfies new() in that case.
+        return named.InstanceConstructors.Any(constructor =>
+            constructor.Parameters.Length == 0 &&
+            constructor.DeclaredAccessibility == Accessibility.Public &&
+            HasSetsRequiredMembersAttribute(constructor));
+
+        static bool HasParameterlessConstructor(ITypeSymbol type, INamedTypeSymbol named)
+            => type.IsValueType ||
+               (named.TypeKind == TypeKind.Class &&
+                !named.IsAbstract &&
+                named.InstanceConstructors.Any(constructor =>
+                    constructor.Parameters.Length == 0 && constructor.DeclaredAccessibility == Accessibility.Public));
+    }
+
+    // INamedTypeSymbol.HasRequiredMembers only covers classes; walk the members for structs.
+    private static bool HasRequiredMembers(INamedTypeSymbol type)
+    {
+        foreach (var member in type.GetMembers())
+        {
+            switch (member)
+            {
+                case IPropertySymbol { IsRequired: true }:
+                case IFieldSymbol { IsRequired: true }:
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasSetsRequiredMembersAttribute(ISymbol constructor)
+    {
+        foreach (var attribute in constructor.GetAttributes())
+        {
+            var attributeClass = attribute.AttributeClass;
+            if (attributeClass is { Name: "SetsRequiredMembersAttribute" } &&
+                attributeClass.ContainingNamespace is { IsGlobalNamespace: false } ns &&
+                ns.ToDisplayString() == "System.Diagnostics.CodeAnalysis")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private ITypeSymbol Substitute(ITypeSymbol type, Dictionary<ITypeParameterSymbol, ITypeSymbol> bindings)
         => type switch

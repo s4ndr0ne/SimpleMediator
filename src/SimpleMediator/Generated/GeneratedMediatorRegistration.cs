@@ -106,6 +106,13 @@ public static class GeneratedMediatorRegistration
         {
             if (!registry.Behaviors.TryGetValue(behaviorType, out var behaviors))
             {
+                // A known behavior whose constraints matched no message at compile time has no closed
+                // descriptor to add; it is not a wiring error.
+                if (registry.KnownBehaviors.Contains(behaviorType))
+                {
+                    continue;
+                }
+
                 throw new InvalidOperationException(
                     $"Pipeline behavior '{behaviorType.FullName}' is not known to the SimpleMediator source generator. " +
                     $"Declare it in the project that calls AddSimpleMediatorGenerated, or pass it to {methodName} as a " +

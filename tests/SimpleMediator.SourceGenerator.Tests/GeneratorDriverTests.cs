@@ -342,6 +342,96 @@ public sealed class GeneratorDriverTests
     }
 
     [Fact]
+    public void Open_generic_behavior_with_no_matching_message_is_known_and_does_not_throw_at_startup()
+    {
+        // A valid behavior whose constraints match no request/notification at compile time produces
+        // zero closed registrations. It is still "known", so AddSimpleMediatorGenerated must not
+        // throw when it is passed to AddBehavior: nothing is registered, and that's correct.
+        var result = Run("""
+            public interface ICommand { }
+            public sealed class Query : IRequest<int> { }
+            public sealed class CommandOnlyBehavior<TRequest, TResponse> : IPipelineBehavior<TRequest, TResponse>
+                where TRequest : IRequest<TResponse>, ICommand
+            {
+                public Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken cancellationToken) => next(cancellationToken);
+            }
+            public static class Composition
+            {
+                public static void Compose(IServiceCollection services)
+                    => services.AddSimpleMediatorGenerated(o =>
+                    {
+                        o.RegisterAssembly(typeof(Composition).Assembly);
+                        o.AddBehavior(typeof(CommandOnlyBehavior<,>));
+                    });
+            }
+            """);
+
+        Assert.Empty(result.CompilationErrors);
+        Assert.Contains("registry.KnowBehavior(typeof(global::CommandOnlyBehavior<,>));", result.Registrations, StringComparison.Ordinal);
+        Assert.DoesNotContain("global::CommandOnlyBehavior<global::Query", result.Registrations, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Unknown_behavior_type_still_throws_at_startup()
+    {
+        // A behavior passed only as an AddBehavior typeof(...) is recorded by the generator, but one
+        // declared nowhere in the scanned compilation and never passed to AddBehavior is invisible.
+        // At startup AddBehavior must still reject such a type as unknown rather than silently
+        // skipping it (that path is covered end-to-end by the runtime validation).
+        var result = Run("""
+            public sealed class Query : IRequest<int> { }
+            public sealed class NotABehavior { }
+            public static class Composition
+            {
+                public static void Compose(IServiceCollection services)
+                    => services.AddSimpleMediatorGenerated(o => o.RegisterAssembly(typeof(Composition).Assembly));
+            }
+            """);
+
+        Assert.DoesNotContain("KnowBehavior(typeof(global::NotABehavior)", result.Registrations, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void New_constraint_rejects_type_with_unset_required_members_CS9040()
+    {
+        // A class/struct with required members has a public parameterless constructor syntactically,
+        // but CS9040 rejects it under new(): the chosen constructor does not set the required members.
+        // The generator must not close a behavior over it, or the emitted code fails to compile.
+        var result = Run(Composition + """
+            public sealed class MustSet : IRequest<int> { public required string Name { get; init; } }
+            public sealed class NeedsNew<TRequest, TResponse> : IPipelineBehavior<TRequest, TResponse>
+                where TRequest : IRequest<TResponse>, new()
+            {
+                public Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken cancellationToken) => next(cancellationToken);
+            }
+            """);
+
+        Assert.Empty(result.CompilationErrors);
+        Assert.DoesNotContain("global::NeedsNew<global::MustSet", result.Registrations, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void New_constraint_accepts_type_with_SetsRequiredMembers_constructor()
+    {
+        var result = Run(Composition + """
+            public sealed class Configured : IRequest<int>
+            {
+                [System.Diagnostics.CodeAnalysis.SetsRequiredMembers]
+                public Configured() { }
+                public required string Name { get; init; }
+            }
+            public sealed class NeedsNew<TRequest, TResponse> : IPipelineBehavior<TRequest, TResponse>
+                where TRequest : IRequest<TResponse>, new()
+            {
+                public Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken cancellationToken) => next(cancellationToken);
+            }
+            """);
+
+        Assert.Empty(result.CompilationErrors);
+        Assert.Contains("global::NeedsNew<global::Configured, int>", result.Registrations, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Generation_is_deterministic()
     {
         const string Source = Composition + """

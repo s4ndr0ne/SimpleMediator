@@ -450,6 +450,51 @@ public sealed class StreamTelemetryNotificationTests
         }
     }
 
+    public sealed record TokenStreamRequest : IStreamRequest<int>;
+
+    public sealed class TokenStreamHandler : IStreamRequestHandler<TokenStreamRequest, int>
+    {
+        public bool ObservedCanBeCanceled { get; private set; }
+
+        public async IAsyncEnumerable<int> Handle(
+            TokenStreamRequest request,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            ObservedCanBeCanceled = cancellationToken.CanBeCanceled;
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return 1;
+        }
+    }
+
+    [Fact]
+    public async Task CreateStream_defers_handler_invocation_and_passes_WithCancellation_token_to_the_handler()
+    {
+        // Regression: with no behaviors and no CreateStream token, the fast path invoked Handle()
+        // immediately with the non-cancellable token, so a handler that uses its parameter never
+        // saw a later WithCancellation(ct). Handle must be deferred until enumeration and must
+        // receive the effective (enumerator) token.
+        var handler = new TokenStreamHandler();
+        var services = new ServiceCollection();
+        services.AddSingleton<IStreamRequestHandler<TokenStreamRequest, int>>(handler);
+        services.AddSimpleMediator();
+
+        using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<ISender>();
+
+        using var cts = new CancellationTokenSource();
+        var enumerator = sender.CreateStream(new TokenStreamRequest()).GetAsyncEnumerator(cts.Token);
+        await using (enumerator)
+        {
+            Assert.False(handler.ObservedCanBeCanceled, "Handle must not run until the stream is enumerated.");
+
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await enumerator.MoveNextAsync());
+            Assert.True(handler.ObservedCanBeCanceled, "The handler must observe the WithCancellation token.");
+        }
+    }
+
     [Fact]
     public async Task CreateStream_propagates_WithCancellation_token_to_behaviors_and_emits_telemetry()
     {

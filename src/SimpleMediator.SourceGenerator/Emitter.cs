@@ -138,6 +138,13 @@ internal static class Emitter
             Line(builder, "registry.AddBehavior<" + behavior.Service + ", " + behavior.Implementation + ">(typeof(" + behavior.Key + "));");
         }
 
+        // Every behavior the generator saw, including ones that closed over no message: the runtime
+        // distinguishes "unknown" from "known but matched nothing" instead of throwing either way.
+        foreach (var knownBehavior in model.KnownBehaviors)
+        {
+            Line(builder, "registry.KnowBehavior(typeof(" + knownBehavior + "));");
+        }
+
         foreach (var chainedCall in model.ChainedModuleCalls)
         {
             Line(builder, chainedCall + "(registry);");

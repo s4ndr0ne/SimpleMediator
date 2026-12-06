@@ -57,14 +57,6 @@ internal sealed class StreamRequestHandlerWrapperImpl<TRequest, TResponse> : Str
         }
 #endif
 
-        // Zero-wrapper fast path when there are no behaviors, no owned transient instance, and no
-        // CreateStream token that could be overwritten by GetAsyncEnumerator(enumeratorToken).
-        if (behaviorList.Count == 0 && !handlerLease.IsDeferredTransient && !cancellationToken.CanBeCanceled)
-        {
-            return handlerLease.Handler!.Handle(typedRequest, cancellationToken)
-                   ?? throw NullStreamException(handlerLease.Handler);
-        }
-
         return IterateStreamAsync(typedRequest, serviceProvider, handlerLease, behaviorList, cancellationToken);
     }
 

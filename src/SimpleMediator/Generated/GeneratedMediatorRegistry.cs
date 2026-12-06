@@ -36,6 +36,13 @@ public sealed class GeneratedMediatorRegistry
     internal Dictionary<Type, List<Func<ServiceLifetime, ServiceDescriptor>>> Behaviors { get; } = new();
 
     /// <summary>
+    /// Every behavior type the generator discovered, even one that closed over no message at
+    /// compile time. Separates "unknown to the generator" (a startup error) from "known but
+    /// matched nothing" (a valid behavior that simply has nothing to wrap yet).
+    /// </summary>
+    internal HashSet<Type> KnownBehaviors { get; } = new();
+
+    /// <summary>
     /// Records that the generator scanned <paramref name="assembly"/> at compile time, so it may be
     /// passed to <see cref="SimpleMediatorOptions.RegisterAssembly(Assembly)"/>.
     /// </summary>
@@ -119,6 +126,19 @@ public sealed class GeneratedMediatorRegistry
         {
             descriptors.Add(factory);
         }
+    }
+
+    /// <summary>
+    /// Records a behavior the source generator analyzed but for which no request, stream request or
+    /// notification satisfied its constraints. The generator emits this so the runtime distinguishes a
+    /// behavior type unknown to the generator from one it knows but has no closed registration for; only
+    /// the former is an error.
+    /// </summary>
+    /// <param name="behaviorType">The behavior type as passed to <c>AddBehavior</c>.</param>
+    public void KnowBehavior(Type behaviorType)
+    {
+        Infrastructure.ThrowHelper.ThrowIfNull(behaviorType);
+        KnownBehaviors.Add(behaviorType);
     }
 
     private static class DescriptorFactory<TService, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TImplementation>

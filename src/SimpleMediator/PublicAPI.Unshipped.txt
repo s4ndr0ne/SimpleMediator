@@ -1,1 +1,2 @@
 #nullable enable
+SimpleMediator.Generated.GeneratedMediatorRegistry.KnowBehavior(System.Type! behaviorType) -> void

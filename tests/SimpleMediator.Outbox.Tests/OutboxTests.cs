@@ -458,6 +458,43 @@ public sealed class OutboxTests
     }
 
     [Fact]
+    public async Task Worker_renews_lease_while_publish_blocks_before_returning_its_task()
+    {
+        // A handler can hold the lease synchronously before it ever returns a Task. The heartbeat
+        // must already be running then, or the lease expires mid-dispatch and a second worker can
+        // reclaim and dispatch the same message concurrently.
+        var leaseDuration = TimeSpan.FromMilliseconds(200);
+        var message = new OutboxMessage(Guid.NewGuid(), nameof(SampleNotification), "slow-sync", DateTimeOffset.UtcNow);
+        var store = new LeaseExpiringOutboxStore(message);
+        var publisher = new SynchronouslyBlockingPublisher(TimeSpan.FromMilliseconds(400));
+        var services = new ServiceCollection();
+        services.AddSingleton<IOutboxStore>(store);
+        services.AddSingleton<IOutboxSerializer, TestOutboxSerializer>();
+        services.AddSingleton<IPublisher>(publisher);
+        services.AddSimpleMediatorOutbox(options =>
+        {
+            options.PollingInterval = TimeSpan.FromMilliseconds(5);
+            options.LeaseDuration = leaseDuration;
+            options.LeaseRenewalInterval = TimeSpan.FromMilliseconds(30);
+        });
+        using var provider = services.BuildServiceProvider();
+
+        var worker = provider.GetServices<IHostedService>().Single();
+        await worker.StartAsync(CancellationToken.None);
+
+        try
+        {
+            await store.Processed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(store.RenewalCount >= 1, "The lease must be renewed while a synchronous publish is still running.");
+            Assert.True(store.ProcessedBeforeExpiry, "The message was marked processed after its lease expired.");
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
     public async Task Worker_still_marks_message_processed_when_in_flight_renewal_throws_non_OCE_on_cancellation()
     {
         var message = new OutboxMessage(Guid.NewGuid(), nameof(SampleNotification), "db-cancel", DateTimeOffset.UtcNow);
@@ -850,6 +887,27 @@ public sealed class OutboxTests
         }
     }
 
+    private sealed class SynchronouslyBlockingPublisher(TimeSpan workDuration) : IPublisher
+    {
+        public Task Publish<TNotification>(TNotification notification, CancellationToken cancellationToken = default)
+            where TNotification : INotification
+        {
+            // Does real work before returning a Task, the case the pre-publish heartbeat must cover.
+            var stopAt = DateTimeOffset.UtcNow + workDuration;
+            while (DateTimeOffset.UtcNow < stopAt)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return Task.FromCanceled(cancellationToken);
+                }
+
+                Thread.Yield();
+            }
+
+            return Task.CompletedTask;
+        }
+    }
+
     private sealed class BlockingTestPublisher : IPublisher
     {
         private int _firstAttempts;
@@ -894,6 +952,8 @@ public sealed class OutboxTests
 
         public TaskCompletionSource LeaseRenewed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Processed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int RenewalCount { get; private set; }
+        public bool ProcessedBeforeExpiry { get; private set; }
 
         public Task EnqueueAsync(OutboxMessage outboxMessage, CancellationToken cancellationToken = default)
             => Task.CompletedTask;
@@ -930,6 +990,7 @@ public sealed class OutboxTests
                     return Task.FromResult(false);
                 }
 
+                RenewalCount++;
                 _leaseUntilUtc = nowUtc.Add(leaseDuration);
                 LeaseRenewed.TrySetResult();
                 return Task.FromResult(true);
@@ -945,6 +1006,7 @@ public sealed class OutboxTests
                     return Task.FromResult(false);
                 }
 
+                ProcessedBeforeExpiry = _leaseUntilUtc > processedAtUtc;
                 _processed = true;
                 _leaseToken = null;
                 _leaseUntilUtc = null;

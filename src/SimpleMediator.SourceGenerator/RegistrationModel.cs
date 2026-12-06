@@ -19,6 +19,7 @@ internal sealed class RegistrationModel : IEquatable<RegistrationModel>
         IReadOnlyList<string> notifications,
         IReadOnlyList<Registration> handlers,
         IReadOnlyList<Registration> behaviors,
+        IReadOnlyList<string> knownBehaviors,
         IReadOnlyList<ReportedDiagnostic> diagnostics)
     {
         UsesGeneratedEntryPoint = usesGeneratedEntryPoint;
@@ -30,6 +31,7 @@ internal sealed class RegistrationModel : IEquatable<RegistrationModel>
         Notifications = notifications;
         Handlers = handlers;
         Behaviors = behaviors;
+        KnownBehaviors = knownBehaviors;
         Diagnostics = diagnostics;
     }
 
@@ -55,6 +57,13 @@ internal sealed class RegistrationModel : IEquatable<RegistrationModel>
 
     public IReadOnlyList<Registration> Behaviors { get; }
 
+    /// <summary>
+    /// Behavior types the generator knows (as <c>typeof</c> operands), including those that closed
+    /// over no message at compile time. Lets the runtime tell an unknown behavior apart from a
+    /// known one that simply matched nothing.
+    /// </summary>
+    public IReadOnlyList<string> KnownBehaviors { get; }
+
     public IReadOnlyList<ReportedDiagnostic> Diagnostics { get; }
 
     public bool Equals(RegistrationModel? other)
@@ -78,6 +87,7 @@ internal sealed class RegistrationModel : IEquatable<RegistrationModel>
                && SequenceEqual(Notifications, other.Notifications)
                && SequenceEqual(Handlers, other.Handlers)
                && SequenceEqual(Behaviors, other.Behaviors)
+               && SequenceEqual(KnownBehaviors, other.KnownBehaviors)
                && SequenceEqual(Diagnostics, other.Diagnostics);
     }
 
@@ -96,6 +106,7 @@ internal sealed class RegistrationModel : IEquatable<RegistrationModel>
             hash = (hash * 397) ^ Notifications.Count;
             hash = (hash * 397) ^ Handlers.Count;
             hash = (hash * 397) ^ Behaviors.Count;
+            hash = (hash * 397) ^ KnownBehaviors.Count;
             hash = (hash * 397) ^ Diagnostics.Count;
             return hash;
         }

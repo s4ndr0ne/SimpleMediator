@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -498,21 +499,43 @@ internal sealed class OutboxDispatcherService(
         var ownsLease = true;
         Exception? dispatchFailure = null;
 
+        // The heartbeat must cover deserialization AND the publication of the notification. An
+        // handler that performs work synchronously (or a serializer that blocks) can otherwise
+        // hold the lease past its expiry before returning a Task at all, which lets another worker
+        // reclaim the message while it is still being dispatched here.
+        using var dispatchCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        using var heartbeatStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var heartbeat = RenewLeaseUntilStoppedAsync(lease, lastRenewedAtUtc, heartbeatStop.Token);
+
         try
         {
-            var dispatchable = serializer.Deserialize(lease.Message)
-                ?? throw new InvalidOperationException("The outbox serializer returned null.");
+            Task publishTask;
+            try
+            {
+                var dispatchable = serializer.Deserialize(lease.Message)
+                    ?? throw new InvalidOperationException("The outbox serializer returned null.");
 
-            using var dispatchCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            var publishTask = dispatchable.PublishAsync(publisher, dispatchCancellation.Token);
+                publishTask = dispatchable.PublishAsync(publisher, dispatchCancellation.Token)
+                    ?? throw new InvalidOperationException("The outbox dispatchable returned a null Task.");
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                await heartbeatStop.CancelAsync().ConfigureAwait(false);
+                await heartbeat.ConfigureAwait(false);
+                throw;
+            }
+            catch (Exception setupException)
+            {
+                await heartbeatStop.CancelAsync().ConfigureAwait(false);
+                ownsLease = await heartbeat.ConfigureAwait(false);
+                ExceptionDispatchInfo.Capture(setupException).Throw();
+                throw;
+            }
 
-            // Avoid allocating a second linked CancellationTokenSource, the heartbeat timer, and
-            // Task.WhenAny when the notification handler completes synchronously (the common case
-            // for in-process handlers).
+            // Avoid Task.WhenAny when the notification handler completes synchronously (the
+            // common case for in-process handlers).
             if (!publishTask.IsCompleted)
             {
-                using var heartbeatStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                var heartbeat = RenewLeaseUntilStoppedAsync(lease, lastRenewedAtUtc, heartbeatStop.Token);
                 try
                 {
                     if (await Task.WhenAny(publishTask, heartbeat).ConfigureAwait(false) == heartbeat
@@ -526,6 +549,11 @@ internal sealed class OutboxDispatcherService(
                     await heartbeatStop.CancelAsync().ConfigureAwait(false);
                     ownsLease = await heartbeat.ConfigureAwait(false);
                 }
+            }
+            else
+            {
+                await heartbeatStop.CancelAsync().ConfigureAwait(false);
+                ownsLease = await heartbeat.ConfigureAwait(false);
             }
 
             await publishTask.ConfigureAwait(false);
