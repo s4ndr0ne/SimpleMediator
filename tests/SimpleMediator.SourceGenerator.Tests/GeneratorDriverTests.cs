@@ -680,6 +680,59 @@ public sealed class GeneratorDriverTests
     }
 
     [Fact]
+    public void Incremental_pipeline_recomputes_when_attribute_const_referenced_from_another_tree_changes()
+    {
+        var parseOptions = new CSharpParseOptions(LanguageVersion.Latest);
+        const string ModuleNamesSource = "public static class ModuleNames { public const string Name = \"Orders\"; }";
+        const string MainSource = Usings + """
+            [assembly: GenerateSimpleMediatorModule(ModuleNames.Name)]
+            """ + Composition + """
+            public sealed class Ping : IRequest<int> { }
+            public sealed class PingHandler : IRequestHandler<Ping, int>
+            {
+                public Task<int> Handle(Ping request, CancellationToken cancellationToken) => Task.FromResult(1);
+            }
+            """;
+
+        var namesTree1 = CSharpSyntaxTree.ParseText(ModuleNamesSource, parseOptions, path: "ModuleNames.cs");
+        var mainTree = CSharpSyntaxTree.ParseText(MainSource, parseOptions, path: "Main.cs");
+        var compilation1 = CSharpCompilation.Create(
+            "AttributeConstInput",
+            [namesTree1, mainTree],
+            References.Value,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            [new SimpleMediatorGenerator().AsSourceGenerator()],
+            parseOptions: parseOptions,
+            driverOptions: new GeneratorDriverOptions(IncrementalGeneratorOutputKind.None, trackIncrementalGeneratorSteps: true));
+
+        driver = driver.RunGenerators(compilation1);
+        var initialRegistrations = driver.GetRunResult().Results.Single().GeneratedSources
+            .First(g => g.HintName == SimpleMediatorGenerator.RegistrationsHintName)
+            .SourceText.ToString();
+        Assert.Contains("SimpleMediatorGeneratedModule_Orders.Populate(registry);", initialRegistrations, StringComparison.Ordinal);
+
+        var namesTree2 = CSharpSyntaxTree.ParseText(
+            ModuleNamesSource.Replace("Orders", "Billing", StringComparison.Ordinal),
+            parseOptions,
+            path: "ModuleNames.cs");
+        var compilation2 = compilation1.ReplaceSyntaxTree(namesTree1, namesTree2);
+
+        driver = driver.RunGenerators(compilation2);
+        var runResult2 = driver.GetRunResult().Results.Single();
+
+        Assert.All(
+            runResult2.TrackedSteps[SimpleMediatorGenerator.BuildModelStepName].SelectMany(step => step.Outputs),
+            output => Assert.Equal(IncrementalStepRunReason.Modified, output.Reason));
+
+        var updatedRegistrations = runResult2.GeneratedSources
+            .First(g => g.HintName == SimpleMediatorGenerator.RegistrationsHintName)
+            .SourceText.ToString();
+        Assert.Contains("SimpleMediatorGeneratedModule_Billing.Populate(registry);", updatedRegistrations, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Closed_handler_with_private_request_argument_reports_SMG002_and_compiles_without_CS0122()
     {
         const string Source = Composition + """

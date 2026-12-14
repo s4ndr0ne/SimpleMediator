@@ -193,7 +193,27 @@ public static class SimpleMediatorDiagnostics
                 throw;
             }
 
-            var enumerator = stream.GetAsyncEnumerator(effectiveToken);
+            // Get the enumerator outside the try-catch that contains yield return,
+            // so we can handle GetAsyncEnumerator exceptions properly.
+            IAsyncEnumerator<TResponse> enumerator;
+            try
+            {
+                enumerator = stream.GetAsyncEnumerator(effectiveToken);
+            }
+            catch (OperationCanceledException)
+            {
+                failed = true;
+                RecordStreamCanceled<TRequest>(activity, startTimestamp);
+                throw;
+            }
+            catch (Exception enumeratorEx)
+            {
+                failed = true;
+                RecordStreamError<TRequest>(activity, startTimestamp, enumeratorEx);
+                throw;
+            }
+
+            // This try-finale allows yield return (no catch block).
             try
             {
                 while (true)
@@ -227,7 +247,23 @@ public static class SimpleMediatorDiagnostics
             }
             finally
             {
-                await enumerator.DisposeAsync().ConfigureAwait(false);
+                var disposedCleanly = false;
+                try
+                {
+                    await DisposeEnumeratorAsync<TRequest, TResponse>(
+                        enumerator,
+                        activity,
+                        startTimestamp,
+                        failed).ConfigureAwait(false);
+                    disposedCleanly = true;
+                }
+                finally
+                {
+                    if (!disposedCleanly)
+                    {
+                        failed = true;
+                    }
+                }
             }
         }
         finally
@@ -264,6 +300,36 @@ public static class SimpleMediatorDiagnostics
 
         var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(first, second);
         return (linkedCts.Token, linkedCts);
+    }
+
+    private static async ValueTask DisposeEnumeratorAsync<TRequest, TResponse>(
+        IAsyncEnumerator<TResponse> enumerator,
+        Activity? activity,
+        long startTimestamp,
+        bool alreadyFailed)
+    {
+        try
+        {
+            await enumerator.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!alreadyFailed)
+            {
+                RecordStreamCanceled<TRequest>(activity, startTimestamp);
+            }
+
+            throw;
+        }
+        catch (Exception disposeEx)
+        {
+            if (!alreadyFailed)
+            {
+                RecordStreamError<TRequest>(activity, startTimestamp, disposeEx);
+            }
+
+            throw;
+        }
     }
 
     private static void RecordStreamCanceled<TRequest>(Activity? activity, long startTimestamp)

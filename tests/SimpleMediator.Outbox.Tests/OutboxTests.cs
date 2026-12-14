@@ -564,6 +564,98 @@ public sealed class OutboxTests
         }
     }
 
+    [Fact]
+    public async Task Worker_does_not_publish_when_cancellation_occurs_during_deserialization()
+    {
+        var message = new OutboxMessage(Guid.NewGuid(), nameof(SampleNotification), "hello", DateTimeOffset.UtcNow);
+        var store = new SingleClaimOutboxStore(message);
+        var serializer = new BlockingDeserializeOutboxSerializer();
+        var publisher = new CountingPublisher();
+        var services = new ServiceCollection();
+        services.AddSingleton<IOutboxStore>(store);
+        services.AddSingleton<IOutboxSerializer>(serializer);
+        services.AddSingleton<IPublisher>(publisher);
+        services.AddSimpleMediatorOutbox(options => options.PollingInterval = TimeSpan.FromMilliseconds(5));
+        using var provider = services.BuildServiceProvider();
+
+        var worker = provider.GetServices<IHostedService>().Single();
+        await worker.StartAsync(CancellationToken.None);
+
+        try
+        {
+            await serializer.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var stopTask = worker.StopAsync(CancellationToken.None);
+            serializer.Release.TrySetResult();
+            await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            serializer.Release.TrySetResult();
+            await worker.StopAsync(CancellationToken.None);
+        }
+
+        Assert.Equal(0, publisher.PublishCount);
+        Assert.Equal(0, store.ProcessedCount);
+        Assert.Equal(0, store.FailedCount);
+    }
+
+    private sealed class SingleClaimOutboxStore(OutboxMessage message) : IOutboxStore
+    {
+        private int _claimed;
+        public int ProcessedCount;
+        public int FailedCount;
+
+        public Task EnqueueAsync(OutboxMessage outboxMessage, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<IReadOnlyList<OutboxLease>> ClaimBatchAsync(int batchSize, DateTimeOffset nowUtc, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
+            => Interlocked.Exchange(ref _claimed, 1) == 0
+                ? Task.FromResult<IReadOnlyList<OutboxLease>>([new(message, Guid.NewGuid())])
+                : Task.FromResult<IReadOnlyList<OutboxLease>>([]);
+
+        public Task<bool> RenewLeaseAsync(OutboxLease lease, DateTimeOffset nowUtc, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
+            => Task.FromResult(true);
+
+        public Task<bool> MarkProcessedAsync(OutboxLease lease, DateTimeOffset processedAtUtc, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref ProcessedCount);
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> MarkFailedAsync(OutboxLease lease, DateTimeOffset retryAtUtc, string error, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref FailedCount);
+            return Task.FromResult(true);
+        }
+    }
+
+    private sealed class BlockingDeserializeOutboxSerializer : IOutboxSerializer
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public OutboxMessage Serialize(INotification notification, Guid messageId, DateTimeOffset occurredAtUtc)
+            => throw new NotSupportedException();
+
+        public IOutboxDispatchable Deserialize(OutboxMessage message)
+        {
+            Entered.TrySetResult();
+            Release.Task.GetAwaiter().GetResult();
+            return new OutboxDispatchable<SampleNotification>(new SampleNotification(message.Payload));
+        }
+    }
+
+    private sealed class CountingPublisher : IPublisher
+    {
+        public int PublishCount;
+
+        public Task Publish<TNotification>(TNotification notification, CancellationToken cancellationToken = default)
+            where TNotification : INotification
+        {
+            Interlocked.Increment(ref PublishCount);
+            return Task.CompletedTask;
+        }
+    }
+
     private sealed class HandoffGapOutboxStore(OutboxMessage first, OutboxMessage second) : IOutboxStore
     {
         private int _claimed;

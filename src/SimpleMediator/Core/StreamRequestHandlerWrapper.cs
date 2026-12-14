@@ -246,14 +246,16 @@ internal static class StreamRequestHandlerResolver
         if (total == 0)
         {
             throw new RequestHandlerResolutionException(
-                $"No stream request handler registered for '{typeof(TRequest).FullName}' with response '{typeof(TResponse).FullName}'.");
+                $"No stream request handler registered for '{typeof(TRequest).FullName}' with response '{typeof(TResponse).FullName}'.",
+                isResolutionError: true);
         }
 
         if (total > 1)
         {
             throw new RequestHandlerResolutionException(
                 $"Multiple stream request handlers registered for '{typeof(TRequest).FullName}' with response '{typeof(TResponse).FullName}'. " +
-                "A stream request can only have one handler.");
+                "A stream request can only have one handler.",
+                isResolutionError: true);
         }
 
         if (Volatile.Read(ref resolutionState) == 0)
@@ -270,6 +272,7 @@ internal static class StreamRequestHandlerResolver
         // that matches the configured lifetime.
         var match = openMatches[0];
         object openGenericHandler;
+        bool created;
         switch (match.Lifetime)
         {
             case ServiceLifetime.Singleton:
@@ -278,7 +281,15 @@ internal static class StreamRequestHandlerResolver
                 openGenericHandler = store.GetOrAdd(
                     (typeof(IStreamRequestHandler<,>), match.ImplementationType, match.RequestType, match.ResponseType),
                     match.Factory,
-                    store.RootProvider);
+                    store.RootProvider,
+                    out created);
+                if (created)
+                {
+                    OpenGenericHandlerDisposer.TrackOrDispose<SingletonOpenGenericHandlerDisposer>(
+                        store.RootProvider,
+                        openGenericHandler);
+                }
+
                 break;
             }
 
@@ -288,7 +299,15 @@ internal static class StreamRequestHandlerResolver
                 openGenericHandler = store.GetOrAdd(
                     (typeof(IStreamRequestHandler<,>), match.ImplementationType, match.RequestType, match.ResponseType),
                     match.Factory,
-                    serviceProvider);
+                    serviceProvider,
+                    out created);
+                if (created)
+                {
+                    OpenGenericHandlerDisposer.TrackOrDispose<ScopedOpenGenericHandlerDisposer>(
+                        serviceProvider,
+                        openGenericHandler);
+                }
+
                 break;
             }
 

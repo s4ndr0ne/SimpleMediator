@@ -390,7 +390,7 @@ services.AddSimpleMediatorOutbox(options =>
 });
 ```
 
-Inject `IOutboxPublisher` where notifications are raised and call `EnqueueAsync` (which persists via `IOutboxStore.EnqueueAsync` and, when `PulseOnEnqueue` is `true`, pulses `IOutboxSignal` immediately so the background worker wakes up without waiting for `PollingInterval`; when `EnqueueAsync` runs inside an uncommitted database transaction, set `PulseOnEnqueue = false` and call `IOutboxSignal.Pulse()` after committing). Both `OutboxPublisher` and `OutboxDispatcherService` use `TimeProvider` (defaulting to `TimeProvider.System` via `TryAddSingleton`) for deterministic testing. While messages wait in a claimed batch or run inside a handler, the worker renews leases seamlessly every `LeaseRenewalInterval` (20 seconds by default, less than the one-minute default lease) without a handoff gap; a lost lease cancels dispatch. Delivery is **at least once**, not exactly once: a process can fail after a handler ran but before the row was marked processed, so notification handlers should be idempotent. `ClaimBatchAsync` must atomically lease ready rows across workers and return a unique `OutboxLease.LeaseToken` per claim. `RenewLeaseAsync`, `MarkProcessedAsync` and `MarkFailedAsync` must act only when that token is still current; `RenewLeaseAsync` returns `false` when the lease expired or another worker reclaimed the message. The store implementation owns persistence schema, attempt limits, and dead-letter policy.
+Inject `IOutboxPublisher` where notifications are raised and call `EnqueueAsync` (which persists via `IOutboxStore.EnqueueAsync` and, when `PulseOnEnqueue` is `true`, pulses `IOutboxSignal` immediately so the background worker wakes up without waiting for `PollingInterval`; when `EnqueueAsync` runs inside an uncommitted database transaction, set `PulseOnEnqueue = false` and call `IOutboxSignal.Pulse()` after committing). Both `OutboxPublisher` and `OutboxDispatcherService` use `TimeProvider` (defaulting to `TimeProvider.System` via `TryAddSingleton`) for deterministic testing. While messages wait in a claimed batch or run inside a handler, the worker renews leases seamlessly every `LeaseRenewalInterval` (20 seconds by default, less than the one-minute default lease, compensated for renewal latency) across deserialization, publication, and finalization without a handoff gap; a lost lease cancels dispatch. If `RetryDelayProvider` throws, the dispatcher logs a warning and falls back to `RetryDelay`. Delivery is **at least once**, not exactly once: a process can fail after a handler ran but before the row was marked processed, so notification handlers should be idempotent. `ClaimBatchAsync` must atomically lease ready rows across workers and return a unique `OutboxLease.LeaseToken` per claim. `RenewLeaseAsync`, `MarkProcessedAsync` and `MarkFailedAsync` must act only when that token is still current; `RenewLeaseAsync` returns `false` when the lease expired or another worker reclaimed the message. The store implementation owns persistence schema, attempt limits, and dead-letter policy.
 
 ### Pre / Post Request Handlers
 Lightweight hooks that run *inside* the behavior pipeline, right before or after the main handler.
@@ -440,6 +440,8 @@ Native-compatible handlers are registered as ordinary open-generic DI services. 
 > The bounded resolution-plan cache stores closed types and factories, not handler instances.
 > Scoped and singleton handler instances live in their respective lifetime stores, keyed by closed
 > implementation and request/response types; evicting a plan never recreates a live instance.
+> Disposal is tracked after handler activation so Microsoft DI's reverse-order disposal tears down
+> scoped and singleton custom-mapped handlers **before** the constructor dependencies they captured.
 >
 > The `Singleton` row is the subtle one. A singleton custom-mapped handler is built once and reused
 > forever, so it must not be built from a request scope: it would capture that scope's `DbContext`
@@ -457,7 +459,7 @@ Native-compatible handlers are registered as ordinary open-generic DI services. 
 > This check runs on every `AddSimpleMediator` call, not only under `ValidateOnBuild`. It reads
 > lifetimes the way Microsoft DI resolves them:
 >
-> - a single dependency uses its **last** registration (matching its key, if any); an
+> - a single dependency uses its **last** registration (matching its key, if any, with `KeyedService.AnyKey` fallback matching Microsoft DI's resolution precedence); an
 >   `IEnumerable<T>` dependency is rejected if **any** matching registration is `Scoped` or `Transient`;
 > - a dependency closed over the handler's own type parameter (for example
 >   `Handler<T>(IRepo<T> repo)` or `ILogger<Handler<T>>`) is checked against its open-generic
@@ -513,12 +515,14 @@ and silently misses some failures.
 | The exception handlers themselves cannot be constructed | **no** — the original exception wins |
 
 **Handler selection is not a request failure.** `RequestHandlerResolutionException` (an
-`InvalidOperationException`) is raised when no handler or more than one handler matches. It is
-deliberately *not* offered to exception handlers: letting a catch-all observe it would hide a wiring
-bug behind whatever substitute response the handler returns, and an exception handler that cannot
-itself be constructed would replace a precise diagnostic with an unrelated DI error. The same
-exception type is raised by the startup validators, so `ValidateOnBuild` and the first failing
-request report identical wording.
+`InvalidOperationException`) is raised with `IsResolutionError == true` when no handler or more than
+one handler matches. Resolution errors are deliberately *not* offered to exception handlers: letting
+a catch-all observe them would hide a wiring bug behind whatever substitute response the handler
+returns, and an exception handler that cannot itself be constructed would replace a precise diagnostic
+with an unrelated DI error. If user handler code itself throws `RequestHandlerResolutionException`
+(`IsResolutionError == false`), it is treated as a normal request failure and routed to exception
+handlers. The same exception type is raised by the startup validators, so `ValidateOnBuild` and the
+first failing request report identical wording.
 
 **A broken exception pipeline never masks the request failure.** If the
 `IRequestExceptionHandler<,>` instances cannot themselves be resolved, the original request
@@ -554,7 +558,7 @@ Basic structural validation runs during **every** `AddSimpleMediator` call, with
 - concrete handler/behavior implementations that are abstract, non-public-constructor, or not activatable by DI;
 - a `Singleton` custom-mapped open-generic handler whose registered constructor dependency graph contains a `Scoped` or `Transient` service (including keyed dependencies; see [Lifetimes of custom-mapped open-generic handlers](#open-generic-request-handlers));
 - `RequireScopedMediator` set to conflicting values by different `AddSimpleMediator` calls;
-- a behavior registered twice for the same request/response pair with conflicting lifetimes.
+- a handler or behavior registered twice for the same service/request slot with conflicting lifetimes across modular calls.
 
 `ValidateOnBuild` (or an explicit `services.ValidateSimpleMediator()`) additionally enables the *conflict* checks, which are the ones that would otherwise surface on live traffic:
 
@@ -568,7 +572,7 @@ Conflict validation can only see request types that have a closed registration; 
 > an ambiguity surfaces as a `RequestHandlerResolutionException` on the *first request* that hits it
 > — i.e. in production, under load, on one endpoint.
 
-> **Modular registration:** `AddSimpleMediator` may be called more than once — e.g. once per module. Closed handlers accumulate, and scanned open-generic handlers are merged across calls. Scanned types are ordered by `FullName` within each assembly so composition does not depend on reflection enumeration order. Explicitly configured `NotificationPublishStrategy` and `OpenGenericResolutionCacheCapacity` override previous values; a later call that leaves them at their defaults preserves the existing module configuration. `RequireScopedMediator` follows the same rule — a call that does not set it keeps the earlier value — with one addition: two calls that set it explicitly to *different* values throw `InvalidOperationException`, so one module cannot silently disable the guard for the others. Once `ValidateOnBuild` is enabled by any module—or `ValidateSimpleMediator()` is called explicitly—subsequent modular calls keep validation enabled so newly added registrations are checked as part of the accumulated composition.
+> **Modular registration:** `AddSimpleMediator` may be called more than once — e.g. once per module. Closed handlers accumulate, and scanned open-generic handlers are merged across calls. Scanned types are ordered by `FullName` within each assembly so composition does not depend on reflection enumeration order. Explicitly configured `NotificationPublishStrategy` and `OpenGenericResolutionCacheCapacity` override previous values; a later call that leaves them at their defaults preserves the existing module configuration. `RequireScopedMediator` follows the same rule — a call that does not set it keeps the earlier value — with one addition: two calls that set it explicitly to *different* values throw `InvalidOperationException`, so one module cannot silently disable the guard for the others. Once `ValidateOnBuild` is enabled by any module—or `ValidateSimpleMediator()` is called explicitly (even before `AddSimpleMediator`)—subsequent modular calls keep validation enabled so newly added registrations are checked as part of the accumulated composition. In source-generated mode (`AddSimpleMediatorGenerated`), `ValidateOnBuild` runs a trim- and AOT-safe subset covering duplicate closed handlers, concrete implementation activation rules, and basic open-generic descriptor shapes.
 
 ## Assembly Scanning Rules
 

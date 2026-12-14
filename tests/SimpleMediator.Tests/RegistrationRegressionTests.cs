@@ -108,6 +108,26 @@ public sealed class RegistrationRegressionTests
     }
 
     [Fact]
+    public void ModularAddSimpleMediator_ThrowsOnConflictingClosedHandlerLifetime()
+    {
+        var services = new ServiceCollection();
+        services.AddSimpleMediator(o =>
+        {
+            o.DefaultLifetime = ServiceLifetime.Singleton;
+            o.RegisterAssembly(typeof(SampleHandler).Assembly, type => type == typeof(SampleHandler));
+        });
+
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            services.AddSimpleMediator(o =>
+            {
+                o.DefaultLifetime = ServiceLifetime.Scoped;
+                o.RegisterAssembly(typeof(SampleHandler).Assembly, type => type == typeof(SampleHandler));
+            }));
+
+        Assert.Contains("conflicting lifetimes", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void ModularAddSimpleMediator_ThrowsOnConflictingCustomOpenGenericHandlerLifetime()
     {
         var services = new ServiceCollection();

@@ -93,7 +93,7 @@ public static class GeneratedMediatorRegistration
 
         if (configuration.ValidationRequested)
         {
-            ValidateSingleRequestHandler(services);
+            MediatorRegistrationValidator.ValidateGenerated(services);
         }
 
         return services;
@@ -136,39 +136,4 @@ public static class GeneratedMediatorRegistration
         }
     }
 
-    // The trim-safe subset of ValidateSimpleMediator: the generator already rejects duplicate handlers
-    // it can see, this also covers handlers registered by hand next to the generated ones.
-    private static void ValidateSingleRequestHandler(IServiceCollection services)
-    {
-        var requestKeys = new HashSet<(Type Request, Type Response)>();
-        var streamKeys = new HashSet<Type>();
-        for (var i = 0; i < services.Count; i++)
-        {
-            var descriptor = services[i];
-            // Generated dispatch uses the ordinary (non-keyed) service lookup, so keyed
-            // handlers do not participate in duplicate detection.
-            if (descriptor.IsKeyedService)
-            {
-                continue;
-            }
-
-            var serviceType = descriptor.ServiceType;
-            if (OpenGenericRegistrationRules.IsClosedRequestHandler(serviceType))
-            {
-                // A request served by a Task handler and a ValueTask handler is still one logical
-                // handler slot, so both interface shapes must normalize to the same key.
-                if (!requestKeys.Add(OpenGenericRegistrationRules.GetRequestHandlerKey(serviceType)))
-                {
-                    throw new RequestHandlerResolutionException(
-                        $"Multiple request handlers registered for '{serviceType.FullName}'. A request can only have one handler.");
-                }
-            }
-            else if (OpenGenericRegistrationRules.IsClosedStreamRequestHandler(serviceType) &&
-                     !streamKeys.Add(serviceType))
-            {
-                throw new RequestHandlerResolutionException(
-                    $"Multiple request handlers registered for '{serviceType.FullName}'. A request can only have one handler.");
-            }
-        }
-    }
 }

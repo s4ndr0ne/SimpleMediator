@@ -124,7 +124,8 @@ internal sealed class MediatorConfiguration
                 "The SimpleMediator source generator registers every concrete request type declared in, handled in, or sent from " +
                 "the project that calls AddSimpleMediatorGenerated; a request type that only exists at runtime (created through " +
                 "reflection, or sent through a generic type parameter) cannot be discovered. Declare or send the closed request " +
-                "type in that project, or use the reflection-based AddSimpleMediator.");
+                "type in that project, or use the reflection-based AddSimpleMediator.",
+                isResolutionError: true);
         }
 
         return ReflectionWrapperFactory.CreateRequestWrapper(key, this);
@@ -143,7 +144,8 @@ internal sealed class MediatorConfiguration
                 $"No source-generated dispatch exists for stream request '{key.Request.FullName}' with response '{key.Response.FullName}'. " +
                 "The SimpleMediator source generator registers every concrete stream request type declared in, handled in, or streamed from " +
                 "the project that calls AddSimpleMediatorGenerated; a stream request type that only exists at runtime cannot be discovered. " +
-                "Declare or stream the closed request type in that project, or use the reflection-based AddSimpleMediator.");
+                "Declare or stream the closed request type in that project, or use the reflection-based AddSimpleMediator.",
+                isResolutionError: true);
         }
 
         return ReflectionWrapperFactory.CreateStreamRequestWrapper(key, this);

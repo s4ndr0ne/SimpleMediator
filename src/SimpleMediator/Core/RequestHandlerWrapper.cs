@@ -115,9 +115,17 @@ internal sealed class RequestHandlerWrapperImpl<TRequest, TResponse> : RequestHa
             {
                 throw;
             }
-            catch (RequestHandlerResolutionException)
+            catch (RequestHandlerResolutionException ex)
             {
-                throw;
+                // Resolution errors are wiring defects and must surface as-is. The same exception
+                // type thrown by user handler code is a normal failure and goes to the handlers.
+                if (ex.IsResolutionError)
+                {
+                    throw;
+                }
+
+                return new ValueTask<TResponse>(RequestHandlerPipeline.HandleExceptionAsync<TRequest, TResponse>(
+                    typedRequest, ex, serviceProvider, cancellationToken));
             }
             catch (Exception exception)
             {
@@ -201,9 +209,17 @@ internal sealed class RequestHandlerWrapperImpl<TRequest, TResponse> : RequestHa
         {
             throw;
         }
-        catch (RequestHandlerResolutionException)
+        catch (RequestHandlerResolutionException ex)
         {
-            throw;
+            // Resolution errors are wiring defects and must surface as-is. The same exception
+            // type thrown by user handler code is a normal failure and goes to the handlers.
+            if (ex.IsResolutionError)
+            {
+                throw;
+            }
+
+            return RequestHandlerPipeline.HandleExceptionAsync<TRequest, TResponse>(
+                typedRequest, ex, serviceProvider, cancellationToken);
         }
         catch (Exception exception)
         {
@@ -331,12 +347,19 @@ internal sealed class RequestHandlerWrapperImpl<TRequest, TResponse> : RequestHa
             // linked token a behavior observed.
             throw;
         }
-        catch (RequestHandlerResolutionException)
+        catch (RequestHandlerResolutionException ex)
         {
             // Handler selection is a wiring defect (no handler / more than one handler), not a
             // failure of the request. Letting an exception handler observe it would hide the
-            // misconfiguration behind a substitute response.
-            throw;
+            // misconfiguration behind a substitute response. The same exception type thrown by a
+            // handler is a normal request failure and goes through the exception handlers.
+            if (ex.IsResolutionError)
+            {
+                throw;
+            }
+
+            return RequestHandlerPipeline.HandleExceptionAsync<TRequest, TResponse>(
+                typedRequest, ex, serviceProvider, cancellationToken);
         }
         catch (Exception exception)
         {

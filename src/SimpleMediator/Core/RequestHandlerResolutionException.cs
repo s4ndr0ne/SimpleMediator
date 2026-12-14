@@ -14,6 +14,16 @@ namespace SimpleMediator.Core;
 /// </remarks>
 public sealed class RequestHandlerResolutionException : InvalidOperationException
 {
+    /// <summary>
+    /// Gets whether this exception represents a handler resolution/finding failure (as opposed to
+    /// an exception thrown by user code inside a handler).
+    /// </summary>
+    /// <remarks>
+    /// Resolution errors indicate a wiring or configuration problem and should not be handled by
+    /// <c>IRequestExceptionHandler</c>. Exceptions from user handler code should be handled normally.
+    /// </remarks>
+    public bool IsResolutionError { get; }
+
     /// <summary>Initializes a new instance of the <see cref="RequestHandlerResolutionException"/> class.</summary>
     public RequestHandlerResolutionException()
     {
@@ -30,5 +40,10 @@ public sealed class RequestHandlerResolutionException : InvalidOperationExceptio
     /// <param name="innerException">The exception that is the cause of this exception.</param>
     public RequestHandlerResolutionException(string message, Exception innerException) : base(message, innerException)
     {
+    }
+
+    internal RequestHandlerResolutionException(string message, bool isResolutionError) : this(message)
+    {
+        IsResolutionError = isResolutionError;
     }
 }

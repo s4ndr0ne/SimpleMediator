@@ -117,14 +117,16 @@ internal static class RequestHandlerResolver
         if (total == 0)
         {
             throw new RequestHandlerResolutionException(
-                $"No request handler registered for '{typeof(TRequest).FullName}' with response '{typeof(TResponse).FullName}'.");
+                $"No request handler registered for '{typeof(TRequest).FullName}' with response '{typeof(TResponse).FullName}'.",
+                isResolutionError: true);
         }
 
         if (total > 1)
         {
             throw new RequestHandlerResolutionException(
                 $"Multiple request handlers registered for '{typeof(TRequest).FullName}' with response '{typeof(TResponse).FullName}'. " +
-                "A request can only have one handler.");
+                "A request can only have one handler.",
+                isResolutionError: true);
         }
 
         if (Volatile.Read(ref resolutionState) == 0)
@@ -147,6 +149,7 @@ internal static class RequestHandlerResolver
         var match = openMatches[0];
         object openGenericHandler;
         object? ownedInstance = null;
+        bool created;
         switch (match.Lifetime)
         {
             case ServiceLifetime.Singleton:
@@ -155,7 +158,17 @@ internal static class RequestHandlerResolver
                 openGenericHandler = store.GetOrAdd(
                     (typeof(IRequestHandler<,>), match.ImplementationType, match.RequestType, match.ResponseType),
                     match.Factory,
-                    store.RootProvider);
+                    store.RootProvider,
+                    out created);
+                if (created)
+                {
+                    // The disposer is resolved from the root provider *after* activation so its
+                    // reverse-order disposal runs before the handler's dependencies.
+                    OpenGenericHandlerDisposer.TrackOrDispose<SingletonOpenGenericHandlerDisposer>(
+                        store.RootProvider,
+                        openGenericHandler);
+                }
+
                 break;
             }
 
@@ -165,7 +178,17 @@ internal static class RequestHandlerResolver
                 openGenericHandler = store.GetOrAdd(
                     (typeof(IRequestHandler<,>), match.ImplementationType, match.RequestType, match.ResponseType),
                     match.Factory,
-                    serviceProvider);
+                    serviceProvider,
+                    out created);
+                if (created)
+                {
+                    // Captured after activation so reverse-order scope disposal tears the handler
+                    // down before the scoped/transient services it captured.
+                    OpenGenericHandlerDisposer.TrackOrDispose<ScopedOpenGenericHandlerDisposer>(
+                        serviceProvider,
+                        openGenericHandler);
+                }
+
                 break;
             }
 

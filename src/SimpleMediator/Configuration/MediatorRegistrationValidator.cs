@@ -57,6 +57,85 @@ internal static class MediatorRegistrationValidator
         ValidateOpenGenericHandlerOverlaps(services);
     }
 
+    /// <summary>
+    /// Trim- and AOT-safe subset of <see cref="Validate"/> used by <c>AddSimpleMediatorGenerated</c>
+    /// when <c>ValidateOnBuild</c> is enabled: checks duplicate closed handlers, concrete
+    /// implementation activation rules, and basic open-generic descriptor shapes without reflection
+    /// over unannotated types or runtime <see cref="Type.MakeGenericType"/>.
+    /// </summary>
+    internal static void ValidateGenerated(IServiceCollection services)
+    {
+        var requestKeys = new HashSet<(Type Request, Type Response)>();
+        var streamKeys = new HashSet<Type>();
+        for (var i = 0; i < services.Count; i++)
+        {
+            var descriptor = services[i];
+            if (descriptor.IsKeyedService)
+            {
+                continue;
+            }
+
+            var serviceType = descriptor.ServiceType;
+            if (OpenGenericRegistrationRules.IsClosedRequestHandler(serviceType))
+            {
+                if (!requestKeys.Add(OpenGenericRegistrationRules.GetRequestHandlerKey(serviceType)))
+                {
+                    throw new Core.RequestHandlerResolutionException(
+                        $"Multiple request handlers registered for '{serviceType.FullName}'. A request can only have one handler.",
+                        isResolutionError: true);
+                }
+            }
+            else if (OpenGenericRegistrationRules.IsClosedStreamRequestHandler(serviceType) &&
+                     !streamKeys.Add(serviceType))
+            {
+                throw new Core.RequestHandlerResolutionException(
+                    $"Multiple stream request handlers registered for '{serviceType.FullName}'. A stream request can only have one handler.",
+                    isResolutionError: true);
+            }
+        }
+
+        ValidateConcreteImplementations(services);
+        ValidateOpenGenericShapesTrimSafe(services);
+    }
+
+    private static void ValidateOpenGenericShapesTrimSafe(IServiceCollection services)
+    {
+        foreach (var descriptor in services)
+        {
+            if (descriptor.IsKeyedService ||
+                descriptor.ImplementationType is not { IsGenericTypeDefinition: true } implementationType ||
+                !descriptor.ServiceType.IsGenericType)
+            {
+                continue;
+            }
+
+            var serviceDefinition = descriptor.ServiceType.GetGenericTypeDefinition();
+            if (!OpenGenericRegistrationRules.IsSupportedOpenGenericService(serviceDefinition))
+            {
+                continue;
+            }
+
+            if (!descriptor.ServiceType.ContainsGenericParameters)
+            {
+                throw new InvalidOperationException(
+                    $"Open-generic implementation '{implementationType.FullName}' cannot be registered for closed service '{descriptor.ServiceType.FullName}'.");
+            }
+
+            if (implementationType.IsAbstract || implementationType.IsInterface)
+            {
+                throw new InvalidOperationException(
+                    $"Open-generic handler or behavior '{implementationType.FullName}' must be concrete.");
+            }
+
+            if (!implementationType.IsValueType &&
+                implementationType.GetConstructors(BindingFlags.Instance | BindingFlags.Public).Length == 0)
+            {
+                throw new InvalidOperationException(
+                    $"Open-generic handler or behavior '{implementationType.FullName}' must expose a public constructor.");
+            }
+        }
+    }
+
     [RequiresUnreferencedCode(ServiceCollectionExtensions.ReflectionMessage)]
     [RequiresDynamicCode(ServiceCollectionExtensions.DynamicCodeMessage)]
     internal static void ValidateRegistrationShape(IServiceCollection services)
@@ -205,33 +284,104 @@ internal static class MediatorRegistrationValidator
     /// Registrations that can satisfy <paramref name="serviceType"/>: exact matches, or — for a
     /// constructed generic such as <c>ILogger&lt;Handler&lt;T&gt;&gt;</c> — registrations of its
     /// open-generic definition (<c>ILogger&lt;&gt;</c>). Returned in registration order.
+    ///
+    /// For keyed services, also includes AnyKey registrations as a fallback, matching Microsoft DI's
+    /// resolution semantics.
     /// </summary>
     private static List<ServiceDescriptor> FindDescriptors(
         IServiceCollection services, Type serviceType, bool isKeyed, object? serviceKey, bool isEnumerable)
     {
         var definition = serviceType.IsGenericType ? serviceType.GetGenericTypeDefinition() : null;
-        var exact = services.Where(descriptor => descriptor.IsKeyedService == isKeyed &&
-            (!isKeyed || Equals(descriptor.ServiceKey, serviceKey)) && descriptor.ServiceType == serviceType).ToList();
-        if (!isEnumerable && (exact.Count > 0 || definition is null))
+        var hasAnyKeyFallback = isKeyed && serviceKey is not null && !Equals(serviceKey, KeyedService.AnyKey);
+
+        if (isEnumerable)
+        {
+            return services.Where(descriptor =>
+                descriptor.IsKeyedService == isKeyed &&
+                (!isKeyed ||
+                 Equals(descriptor.ServiceKey, serviceKey) ||
+                 (hasAnyKeyFallback && Equals(descriptor.ServiceKey, KeyedService.AnyKey))) &&
+                (descriptor.ServiceType == serviceType || (definition is not null && descriptor.ServiceType == definition))).ToList();
+        }
+
+        // Match Microsoft DI's single-service resolution precedence:
+        // 1. Exact serviceType with exact key
+        // 2. Exact serviceType with AnyKey fallback (when keyed)
+        // 3. Open-generic definition with exact key
+        // 4. Open-generic definition with AnyKey fallback (when keyed)
+        var exact = services.Where(descriptor =>
+            descriptor.IsKeyedService == isKeyed &&
+            (!isKeyed || Equals(descriptor.ServiceKey, serviceKey)) &&
+            descriptor.ServiceType == serviceType).ToList();
+        if (exact.Count > 0)
         {
             return exact;
         }
 
-        return services.Where(descriptor => descriptor.IsKeyedService == isKeyed &&
+        if (hasAnyKeyFallback)
+        {
+            var anyKeyExact = services.Where(descriptor =>
+                descriptor.IsKeyedService &&
+                Equals(descriptor.ServiceKey, KeyedService.AnyKey) &&
+                descriptor.ServiceType == serviceType).ToList();
+            if (anyKeyExact.Count > 0)
+            {
+                return anyKeyExact;
+            }
+        }
+
+        if (definition is null)
+        {
+            return exact;
+        }
+
+        var open = services.Where(descriptor =>
+            descriptor.IsKeyedService == isKeyed &&
             (!isKeyed || Equals(descriptor.ServiceKey, serviceKey)) &&
-            (descriptor.ServiceType == definition || (isEnumerable && descriptor.ServiceType == serviceType))).ToList();
+            descriptor.ServiceType == definition).ToList();
+        if (open.Count > 0)
+        {
+            return open;
+        }
+
+        if (hasAnyKeyFallback)
+        {
+            return services.Where(descriptor =>
+                descriptor.IsKeyedService &&
+                Equals(descriptor.ServiceKey, KeyedService.AnyKey) &&
+                descriptor.ServiceType == definition).ToList();
+        }
+
+        return open;
     }
 
     private static List<ServiceDescriptor> FindClosedGenericOverrides(
         IServiceCollection services, Type openServicePattern, bool isKeyed, object? serviceKey)
     {
         var openGenericDefinition = openServicePattern.GetGenericTypeDefinition();
-        return services.Where(descriptor => descriptor.IsKeyedService == isKeyed &&
+
+        // Exact match for the given key
+        var exact = services.Where(descriptor => descriptor.IsKeyedService == isKeyed &&
             (!isKeyed || Equals(descriptor.ServiceKey, serviceKey)) &&
             descriptor.ServiceType.IsGenericType &&
             !descriptor.ServiceType.IsGenericTypeDefinition &&
             descriptor.ServiceType.GetGenericTypeDefinition() == openGenericDefinition &&
             OpenGenericMatcher.CanUnify(openServicePattern, descriptor.ServiceType)).ToList();
+
+        // If not found and we have an explicit key, also check AnyKey fallback (Microsoft DI semantics)
+        if (isKeyed && serviceKey is not null && !Equals(serviceKey, KeyedService.AnyKey))
+        {
+            var anyKeyMatches = services.Where(descriptor =>
+                descriptor.IsKeyedService &&
+                Equals(descriptor.ServiceKey, KeyedService.AnyKey) &&
+                descriptor.ServiceType.IsGenericType &&
+                !descriptor.ServiceType.IsGenericTypeDefinition &&
+                descriptor.ServiceType.GetGenericTypeDefinition() == openGenericDefinition &&
+                OpenGenericMatcher.CanUnify(openServicePattern, descriptor.ServiceType)).ToList();
+            exact.AddRange(anyKeyMatches);
+        }
+
+        return exact;
     }
 
     private static InvalidOperationException UnknowableDependency(Type handlerType, Type dependencyType)
@@ -523,28 +673,39 @@ internal static class MediatorRegistrationValidator
 
     private static string CanonicalizeInterfacePattern(Type openHandler, Type implementedInterface)
     {
-        var parameters = openHandler.GetGenericArguments();
         var args = implementedInterface.GetGenericArguments();
-        return CanonicalizePatternType(args[0], parameters) + "|" + CanonicalizePatternType(args[1], parameters);
+
+        // Normalize type parameters by their first occurrence in the implemented interface pattern
+        // (request first, then response), not by the handler's declaration order. This makes
+        // Request<T, U>|T and Request<U, T>|U alpha-equivalent even when the handler declares its
+        // generic parameters as <T, U> in both cases.
+        var paramMapping = new Dictionary<Type, string>(openHandler.GetGenericArguments().Length);
+
+        return CanonicalizePatternType(args[0], paramMapping) + "|" + CanonicalizePatternType(args[1], paramMapping);
     }
 
-    private static string CanonicalizePatternType(Type pattern, Type[] handlerTypeParams)
+    private static string CanonicalizePatternType(Type pattern, Dictionary<Type, string> paramMapping)
     {
         if (pattern.IsGenericParameter)
         {
-            var index = Array.IndexOf(handlerTypeParams, pattern);
-            return index >= 0 ? "$" + index : pattern.Name;
+            if (!paramMapping.TryGetValue(pattern, out var canonical))
+            {
+                canonical = "$" + paramMapping.Count;
+                paramMapping.Add(pattern, canonical);
+            }
+
+            return canonical;
         }
 
         if (pattern.IsArray)
         {
-            return CanonicalizePatternType(pattern.GetElementType()!, handlerTypeParams) + "[" + pattern.GetArrayRank() + "]";
+            return CanonicalizePatternType(pattern.GetElementType()!, paramMapping) + "[" + pattern.GetArrayRank() + "]";
         }
 
         if (pattern.IsGenericType)
         {
             var def = pattern.GetGenericTypeDefinition();
-            var renderedArgs = string.Join(",", pattern.GetGenericArguments().Select(arg => CanonicalizePatternType(arg, handlerTypeParams)));
+            var renderedArgs = string.Join(",", pattern.GetGenericArguments().Select(arg => CanonicalizePatternType(arg, paramMapping)));
             return (def.FullName ?? def.Name) + "<" + renderedArgs + ">";
         }
 

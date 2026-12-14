@@ -366,7 +366,7 @@ public class RegressionTests
             }));
 
         var servicesWithTypedFactory = new ServiceCollection();
-        servicesWithTypedFactory.AddTransient<IRequestHandler<RegressionPingRequest, int>, RegressionPingHandler>(_ => new RegressionPingHandler());
+        servicesWithTypedFactory.AddScoped<IRequestHandler<RegressionPingRequest, int>, RegressionPingHandler>(_ => new RegressionPingHandler());
         servicesWithTypedFactory.AddSimpleMediator(options =>
             options.RegisterAssembly(
                 typeof(RegressionPingHandler).Assembly,

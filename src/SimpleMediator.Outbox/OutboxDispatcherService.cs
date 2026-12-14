@@ -1,4 +1,3 @@
-using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -335,7 +334,36 @@ internal sealed class OutboxDispatcherService(
         {
             try
             {
-                await Task.Delay(_options.LeaseRenewalInterval, _timeProvider, heartbeatToken).ConfigureAwait(false);
+                // Base the delay on each lease's last renewal time rather than "now + interval":
+                // this accounts both for time already spent in ClaimBatchAsync before the queue
+                // heartbeat starts and for renewal latency, keeping the renewal cadence from
+                // stretching past the lease duration.
+                DateTimeOffset? nextRenewalAtUtc = null;
+                for (var i = 0; i < messages.Count; i++)
+                {
+                    if (Volatile.Read(ref leaseStates[i]) != 0)
+                    {
+                        continue;
+                    }
+
+                    var renewedAt = new DateTimeOffset(Volatile.Read(ref lastRenewedUtcTicks[i]), TimeSpan.Zero);
+                    var candidate = renewedAt + _options.LeaseRenewalInterval;
+                    if (nextRenewalAtUtc is null || candidate < nextRenewalAtUtc.Value)
+                    {
+                        nextRenewalAtUtc = candidate;
+                    }
+                }
+
+                if (nextRenewalAtUtc is null)
+                {
+                    return;
+                }
+
+                var delay = nextRenewalAtUtc.Value - _timeProvider.GetUtcNow();
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay, _timeProvider, heartbeatToken).ConfigureAwait(false);
+                }
 
                 var hasQueued = false;
                 for (var i = 0; i < messages.Count; i++)
@@ -496,107 +524,138 @@ internal sealed class OutboxDispatcherService(
         IPublisher publisher,
         CancellationToken stoppingToken)
     {
-        var ownsLease = true;
         Exception? dispatchFailure = null;
+        var leaseLost = false;
+        var canceledByLeaseLoss = false;
 
-        // The heartbeat must cover deserialization AND the publication of the notification. An
-        // handler that performs work synchronously (or a serializer that blocks) can otherwise
-        // hold the lease past its expiry before returning a Task at all, which lets another worker
-        // reclaim the message while it is still being dispatched here.
+        // A single heartbeat covers deserialization, publication and finalization. Keeping it alive
+        // through MarkProcessed/MarkFailed closes the window in which the lease could expire between
+        // publish completion and finalization. When the lease is lost while a handler is running,
+        // the dispatch token is canceled so the handler can observe it.
         using var dispatchCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         using var heartbeatStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var heartbeat = RenewLeaseUntilStoppedAsync(lease, lastRenewedAtUtc, heartbeatStop.Token);
+#pragma warning disable CA2025 // heartbeat is awaited in the finally block before the token sources are disposed.
+        var heartbeat = RenewLeaseUntilStoppedAsync(lease, lastRenewedAtUtc, heartbeatStop.Token, dispatchCancellation);
+#pragma warning restore CA2025
 
         try
         {
-            Task publishTask;
             try
             {
+                // Do not even deserialize/publish after shutdown was requested; a canceled token
+                // must not be handed to a handler that would then perform work during shutdown.
+                stoppingToken.ThrowIfCancellationRequested();
+
                 var dispatchable = serializer.Deserialize(lease.Message)
                     ?? throw new InvalidOperationException("The outbox serializer returned null.");
 
-                publishTask = dispatchable.PublishAsync(publisher, dispatchCancellation.Token)
-                    ?? throw new InvalidOperationException("The outbox dispatchable returned a null Task.");
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                await heartbeatStop.CancelAsync().ConfigureAwait(false);
-                await heartbeat.ConfigureAwait(false);
-                throw;
-            }
-            catch (Exception setupException)
-            {
-                await heartbeatStop.CancelAsync().ConfigureAwait(false);
-                ownsLease = await heartbeat.ConfigureAwait(false);
-                ExceptionDispatchInfo.Capture(setupException).Throw();
-                throw;
-            }
+                stoppingToken.ThrowIfCancellationRequested();
 
-            // Avoid Task.WhenAny when the notification handler completes synchronously (the
-            // common case for in-process handlers).
-            if (!publishTask.IsCompleted)
-            {
-                try
+                // A slow (or blocking) deserializer can outlive the lease. The heartbeat cancels
+                // dispatchCancellation when the lease is lost, and completing with false also
+                // reports that another worker may own the message. Do not publish in either case.
+                if (heartbeat.IsCompleted)
+                {
+                    leaseLost = !await heartbeat.ConfigureAwait(false);
+                    if (leaseLost)
+                    {
+                        return;
+                    }
+                }
+
+                if (dispatchCancellation.Token.IsCancellationRequested)
+                {
+                    stoppingToken.ThrowIfCancellationRequested();
+                    leaseLost = true;
+                    return;
+                }
+
+                var publishTask = dispatchable.PublishAsync(publisher, dispatchCancellation.Token)
+                    ?? throw new InvalidOperationException("The outbox dispatchable returned a null Task.");
+
+                // Avoid Task.WhenAny when the notification handler completes synchronously (the
+                // common case for in-process handlers).
+                if (!publishTask.IsCompleted)
                 {
                     if (await Task.WhenAny(publishTask, heartbeat).ConfigureAwait(false) == heartbeat
                         && !await heartbeat.ConfigureAwait(false))
                     {
+                        leaseLost = true;
+                        canceledByLeaseLoss = true;
                         await dispatchCancellation.CancelAsync().ConfigureAwait(false);
                     }
                 }
-                finally
+
+                await publishTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                if ((dispatchCancellation.IsCancellationRequested && !stoppingToken.IsCancellationRequested) ||
+                    (heartbeat.IsCompleted && !await heartbeat.ConfigureAwait(false)))
                 {
-                    await heartbeatStop.CancelAsync().ConfigureAwait(false);
-                    ownsLease = await heartbeat.ConfigureAwait(false);
+                    leaseLost = true;
+                    canceledByLeaseLoss = true;
                 }
+
+                if (canceledByLeaseLoss && exception is OperationCanceledException)
+                {
+                    return;
+                }
+
+                dispatchFailure = exception;
             }
-            else
+
+            if (dispatchFailure is null)
             {
-                await heartbeatStop.CancelAsync().ConfigureAwait(false);
-                ownsLease = await heartbeat.ConfigureAwait(false);
+                // Verify shutdown was not requested and we still own the lease before marking success.
+                // The heartbeat remains active until this check, so a lost lease is visible here.
+                if (stoppingToken.IsCancellationRequested ||
+                    dispatchCancellation.Token.IsCancellationRequested ||
+                    leaseLost ||
+                    (heartbeat.IsCompleted && !await heartbeat.ConfigureAwait(false)))
+                {
+                    return;
+                }
+
+                try
+                {
+                    if (!await store.MarkProcessedAsync(lease, _timeProvider.GetUtcNow(), CancellationToken.None).ConfigureAwait(false))
+                    {
+                        OutboxLog.LeaseLost(_logger, lease.Message.Id);
+                    }
+                }
+                catch (Exception exception)
+                {
+                    OutboxLog.MarkProcessedFailed(_logger, exception, lease.Message.Id);
+                    await ReleaseFailedLeaseAsync(store, lease, exception).ConfigureAwait(false);
+                }
+
+                return;
             }
 
-            await publishTask.ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            dispatchFailure = exception;
-        }
-
-        if (!ownsLease)
-        {
-            return;
-        }
-
-        if (dispatchFailure is not null)
-        {
             OutboxLog.DispatchFailed(_logger, dispatchFailure, lease.Message.Id);
-            await ReleaseFailedLeaseAsync(store, lease, dispatchFailure).ConfigureAwait(false);
-            return;
-        }
 
-        try
-        {
-            if (!await store.MarkProcessedAsync(lease, _timeProvider.GetUtcNow(), CancellationToken.None).ConfigureAwait(false))
-            {
-                OutboxLog.LeaseLost(_logger, lease.Message.Id);
-            }
+            // Attempt to record the failure even when lease ownership was lost during a transient
+            // renewal failure: MarkFailedAsync rejects a stale lease, but a lease that is still valid
+            // must count the attempt and apply the retry delay instead of being silently re-queued.
+            await ReleaseFailedLeaseAsync(store, lease, dispatchFailure).ConfigureAwait(false);
         }
-        catch (Exception exception)
+        finally
         {
-            OutboxLog.MarkProcessedFailed(_logger, exception, lease.Message.Id);
-            await ReleaseFailedLeaseAsync(store, lease, exception).ConfigureAwait(false);
+            await heartbeatStop.CancelAsync().ConfigureAwait(false);
+            await heartbeat.ConfigureAwait(false);
         }
     }
 
     private async Task<bool> RenewLeaseUntilStoppedAsync(
         OutboxLease lease,
         DateTimeOffset lastRenewedAtUtc,
-        CancellationToken heartbeatToken)
+        CancellationToken heartbeatToken,
+        CancellationTokenSource? leaseLostCancellation = null)
     {
         var nextDelay = (_options.LeaseRenewalInterval - (_timeProvider.GetUtcNow() - lastRenewedAtUtc));
         while (true)
@@ -621,12 +680,25 @@ internal sealed class OutboxDispatcherService(
                     if (renewed)
                     {
                         lastRenewedAtUtc = renewAtUtc;
-                        nextDelay = _options.LeaseRenewalInterval;
+                        // Schedule from the moment the renewal *started* and subtract the renewal
+                        // latency; otherwise the effective cadence is interval + latency and can
+                        // approach the lease duration.
+                        nextDelay = _options.LeaseRenewalInterval - (_timeProvider.GetUtcNow() - lastRenewedAtUtc);
+                        if (nextDelay < TimeSpan.Zero)
+                        {
+                            nextDelay = TimeSpan.Zero;
+                        }
+
                         continue;
                     }
                 }
 
                 OutboxLog.LeaseLost(_logger, lease.Message.Id);
+                if (leaseLostCancellation is not null)
+                {
+                    await leaseLostCancellation.CancelAsync().ConfigureAwait(false);
+                }
+
                 return false;
             }
             catch (OperationCanceledException) when (heartbeatToken.IsCancellationRequested)
@@ -656,6 +728,11 @@ internal sealed class OutboxDispatcherService(
                     continue;
                 }
 
+                if (leaseLostCancellation is not null)
+                {
+                    await leaseLostCancellation.CancelAsync().ConfigureAwait(false);
+                }
+
                 return false;
             }
         }
@@ -663,21 +740,31 @@ internal sealed class OutboxDispatcherService(
 
     private async Task ReleaseFailedLeaseAsync(IOutboxStore store, OutboxLease lease, Exception exception)
     {
+        TimeSpan delay;
         try
         {
-            var delay = _options.RetryDelayProvider is { } provider
+            delay = _options.RetryDelayProvider is { } provider
                 ? provider(lease, exception)
                 : _options.RetryDelay;
-            if (delay < TimeSpan.Zero)
-            {
-                delay = TimeSpan.Zero;
-            }
+        }
+        catch (Exception delayProviderException)
+        {
+            OutboxLog.RetryDelayProviderFailed(_logger, delayProviderException, lease.Message.Id);
+            delay = _options.RetryDelay;
+        }
 
-            var nowUtc = _timeProvider.GetUtcNow();
-            var retryAtUtc = DateTimeOffset.MaxValue - nowUtc <= delay
-                ? DateTimeOffset.MaxValue
-                : nowUtc.Add(delay);
+        if (delay < TimeSpan.Zero)
+        {
+            delay = TimeSpan.Zero;
+        }
 
+        var nowUtc = _timeProvider.GetUtcNow();
+        var retryAtUtc = DateTimeOffset.MaxValue - nowUtc <= delay
+            ? DateTimeOffset.MaxValue
+            : nowUtc.Add(delay);
+
+        try
+        {
             var released = await store.MarkFailedAsync(
                 lease,
                 retryAtUtc,

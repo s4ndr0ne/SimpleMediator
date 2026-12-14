@@ -292,4 +292,16 @@ public sealed class GeneratedRegistrationTests
             options.ValidateOnBuild = true;
         }));
     }
+
+    [Fact]
+    public void ValidateOnBuild_rejects_invalid_open_generic_registration_shape()
+    {
+        var services = new ServiceCollection();
+        services.AddTransient(typeof(IRequestHandler<,>), typeof(PingHandler));
+
+        var exception = Assert.Throws<InvalidOperationException>(() =>
+            services.AddSimpleMediatorGenerated(options => options.ValidateOnBuild = true));
+
+        Assert.Contains("does not implement", exception.Message, StringComparison.Ordinal);
+    }
 }

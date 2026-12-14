@@ -1,6 +1,8 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Text;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
 
@@ -42,7 +44,7 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
         var declarationHeaders = context.SyntaxProvider
             .CreateSyntaxProvider(
                 static (node, _) => IsRelevantDeclarationSyntax(node),
-                static (syntaxContext, _) => GetDeclarationHeader(syntaxContext.Node))
+                static (syntaxContext, cancellationToken) => GetDeclarationHeader(syntaxContext.Node, syntaxContext.SemanticModel, cancellationToken))
             .Collect()
             .Select(static (headers, _) => new EquatableArray<string>(headers));
 
@@ -96,10 +98,16 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
             or BaseNamespaceDeclarationSyntax
             or AttributeListSyntax { Target.Identifier.ValueText: "assembly" or "module" };
 
-    private static string GetDeclarationHeader(SyntaxNode node)
+    private static string GetDeclarationHeader(
+        SyntaxNode node,
+        SemanticModel? semanticModel = null,
+        CancellationToken cancellationToken = default)
     {
         switch (node)
         {
+            case AttributeListSyntax attributeList:
+                return GetAttributeListHeader(attributeList, semanticModel, cancellationToken);
+
             case BaseTypeDeclarationSyntax typeDeclaration:
             {
                 var sb = new StringBuilder(128);
@@ -115,8 +123,12 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
                     }
                 }
 
-                sb.Append(typeDeclaration.AttributeLists)
-                  .Append('|')
+                foreach (var attributeList in typeDeclaration.AttributeLists)
+                {
+                    sb.Append('|').Append(GetAttributeListHeader(attributeList, semanticModel, cancellationToken));
+                }
+
+                sb.Append('|')
                   .Append(typeDeclaration.Modifiers)
                   .Append('|')
                   .Append(typeDeclaration.RawKind)
@@ -141,7 +153,28 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
                             sb.Append("|ctor:")
                               .Append(ctor.Modifiers)
                               .Append(':')
+                              .Append(ctor.AttributeLists)
+                              .Append(':')
                               .Append(ctor.ParameterList.Parameters.Count);
+                        }
+                        else if (member is PropertyDeclarationSyntax prop)
+                        {
+                            // Required members affect new() constraint validity
+                            if (prop.Modifiers.Any(SyntaxKind.RequiredKeyword))
+                            {
+                                sb.Append("|required:").Append(prop.Identifier.ValueText);
+                            }
+                        }
+                        else if (member is FieldDeclarationSyntax field)
+                        {
+                            // Required fields affect new() constraint validity
+                            if (field.Modifiers.Any(SyntaxKind.RequiredKeyword))
+                            {
+                                foreach (var variable in field.Declaration.Variables)
+                                {
+                                    sb.Append("|required:").Append(variable.Identifier.ValueText);
+                                }
+                            }
                         }
                     }
                 }
@@ -159,6 +192,43 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
             default:
                 return node.ToString();
         }
+    }
+
+    // Attribute syntax alone does not change when the value of a const referenced in an attribute
+    // argument changes (for example [assembly: SimpleMediatorModule(ModuleNames.Name)]). Include the
+    // semantically evaluated constant values in the fingerprint so incremental caching is invalidated.
+    private static string GetAttributeListHeader(
+        AttributeListSyntax attributeList,
+        SemanticModel? semanticModel,
+        CancellationToken cancellationToken)
+    {
+        var sb = new StringBuilder(attributeList.ToString());
+        if (semanticModel is null)
+        {
+            return sb.ToString();
+        }
+
+        foreach (var attribute in attributeList.Attributes)
+        {
+            if (attribute.ArgumentList is null)
+            {
+                continue;
+            }
+
+            foreach (var argument in attribute.ArgumentList.Arguments)
+            {
+                var constant = semanticModel.GetConstantValue(argument.Expression, cancellationToken);
+                if (constant.HasValue)
+                {
+                    sb.Append("|const=")
+                      .Append(constant.Value is null
+                          ? "null"
+                          : Convert.ToString(constant.Value, CultureInfo.InvariantCulture));
+                }
+            }
+        }
+
+        return sb.ToString();
     }
 
     private static InvocationSignature GetInvocationSignature(
@@ -223,12 +293,13 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
 
             if (reference is CompilationReference compilationReference)
             {
-                foreach (var syntaxTree in compilationReference.Compilation.SyntaxTrees)
+                var referenceCompilation = compilationReference.Compilation;
+                foreach (var syntaxTree in referenceCompilation.SyntaxTrees)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     sb.Append('#').Append(syntaxTree.FilePath);
                     var root = syntaxTree.GetRoot(cancellationToken);
-                    AppendRelevantDeclarationHeaders(root, sb, cancellationToken);
+                    AppendRelevantDeclarationHeaders(root, sb, referenceCompilation.GetSemanticModel(syntaxTree), cancellationToken);
                 }
             }
         }
@@ -238,71 +309,75 @@ public sealed class SimpleMediatorGenerator : IIncrementalGenerator
 
     // Walks only structural containers (compilation unit -> namespaces -> type declarations)
     // instead of DescendantNodes() so method/property bodies in referenced projects are never visited.
-    private static void AppendRelevantDeclarationHeaders(SyntaxNode node, StringBuilder sb, CancellationToken cancellationToken)
+    private static void AppendRelevantDeclarationHeaders(
+        SyntaxNode node,
+        StringBuilder sb,
+        SemanticModel? semanticModel,
+        CancellationToken cancellationToken)
     {
         switch (node)
         {
             case CompilationUnitSyntax unit:
                 foreach (var externAlias in unit.Externs)
                 {
-                    sb.Append(';').Append(GetDeclarationHeader(externAlias));
+                    sb.Append(';').Append(GetDeclarationHeader(externAlias, semanticModel, cancellationToken));
                 }
 
                 foreach (var usingDirective in unit.Usings)
                 {
-                    sb.Append(';').Append(GetDeclarationHeader(usingDirective));
+                    sb.Append(';').Append(GetDeclarationHeader(usingDirective, semanticModel, cancellationToken));
                 }
 
                 foreach (var attributeList in unit.AttributeLists)
                 {
                     if (IsRelevantDeclarationSyntax(attributeList))
                     {
-                        sb.Append(';').Append(GetDeclarationHeader(attributeList));
+                        sb.Append(';').Append(GetDeclarationHeader(attributeList, semanticModel, cancellationToken));
                     }
                 }
 
                 foreach (var member in unit.Members)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    AppendRelevantDeclarationHeaders(member, sb, cancellationToken);
+                    AppendRelevantDeclarationHeaders(member, sb, semanticModel, cancellationToken);
                 }
 
                 break;
 
             case BaseNamespaceDeclarationSyntax ns:
-                sb.Append(';').Append(GetDeclarationHeader(ns));
+                sb.Append(';').Append(GetDeclarationHeader(ns, semanticModel, cancellationToken));
                 foreach (var externAlias in ns.Externs)
                 {
-                    sb.Append(';').Append(GetDeclarationHeader(externAlias));
+                    sb.Append(';').Append(GetDeclarationHeader(externAlias, semanticModel, cancellationToken));
                 }
 
                 foreach (var usingDirective in ns.Usings)
                 {
-                    sb.Append(';').Append(GetDeclarationHeader(usingDirective));
+                    sb.Append(';').Append(GetDeclarationHeader(usingDirective, semanticModel, cancellationToken));
                 }
 
                 foreach (var member in ns.Members)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    AppendRelevantDeclarationHeaders(member, sb, cancellationToken);
+                    AppendRelevantDeclarationHeaders(member, sb, semanticModel, cancellationToken);
                 }
 
                 break;
 
             case TypeDeclarationSyntax typeDeclaration:
-                sb.Append(';').Append(GetDeclarationHeader(typeDeclaration));
+                sb.Append(';').Append(GetDeclarationHeader(typeDeclaration, semanticModel, cancellationToken));
                 foreach (var member in typeDeclaration.Members)
                 {
                     if (member is BaseTypeDeclarationSyntax)
                     {
-                        AppendRelevantDeclarationHeaders(member, sb, cancellationToken);
+                        AppendRelevantDeclarationHeaders(member, sb, semanticModel, cancellationToken);
                     }
                 }
 
                 break;
 
             case BaseTypeDeclarationSyntax otherType:
-                sb.Append(';').Append(GetDeclarationHeader(otherType));
+                sb.Append(';').Append(GetDeclarationHeader(otherType, semanticModel, cancellationToken));
                 break;
         }
     }

@@ -93,6 +93,11 @@ public static class ServiceCollectionExtensions
         services.TryAdd(new ServiceDescriptor(typeof(IPublisher), static provider => provider.GetRequiredService<IMediator>(), ServiceLifetime.Transient));
         services.TryAddScoped<OpenGenericScopedLifetimeStore>();
         services.TryAddSingleton<OpenGenericSingletonLifetimeStore>();
+        // Transient disposers: each handler activation captures a fresh instance *after* its
+        // constructor dependencies, so reverse-order disposal tears the handler down before the
+        // services it depends on (see OpenGenericHandlerDisposer).
+        services.TryAddTransient<ScopedOpenGenericHandlerDisposer>();
+        services.TryAddTransient<SingletonOpenGenericHandlerDisposer>();
         services.TryAddSingleton<MediatorRuntimeCache>();
     }
 
@@ -112,9 +117,28 @@ public static class ServiceCollectionExtensions
         var configuration = services
             .LastOrDefault(descriptor => !descriptor.IsKeyedService && descriptor.ServiceType == typeof(MediatorConfiguration))?
             .ImplementationInstance as MediatorConfiguration;
-        configuration?.RequestValidation();
+
+        if (configuration is not null)
+        {
+            configuration.RequestValidation();
+        }
+        else
+        {
+            // No MediatorConfiguration exists yet; register a marker service that will be
+            // consumed when AddSimpleMediator creates the configuration.
+            services.TryAddSingleton(ValidationRequestedMarker.Instance);
+        }
 
         return services;
+    }
+
+    /// <summary>
+    /// Marker service to persist validation intent across modular AddSimpleMediator calls.
+    /// </summary>
+    private sealed class ValidationRequestedMarker
+    {
+        public static readonly ValidationRequestedMarker Instance = new();
+        private ValidationRequestedMarker() { }
     }
 
     [RequiresUnreferencedCode(ReflectionMessage)]
@@ -221,6 +245,15 @@ public static class ServiceCollectionExtensions
             "request/response pair. Align the lifetime across modules, or register a distinct behavior type per " +
             "configuration.");
 
+    internal static void ThrowConflictingRegistrationLifetime(
+        ServiceDescriptor descriptor,
+        Type implementationType,
+        ServiceLifetime existingLifetime)
+        => throw new InvalidOperationException(
+            $"Service '{descriptor.ServiceType.FullName}' is registered with implementation '{implementationType.FullName}' " +
+            $"and conflicting lifetimes ({existingLifetime} and {descriptor.Lifetime}) across AddSimpleMediator calls. " +
+            "Align DefaultLifetime across modules, or register a distinct implementation type per configuration.");
+
     internal sealed class ServiceRegistrationIndex
     {
         private readonly IServiceCollection _services;
@@ -269,18 +302,59 @@ public static class ServiceCollectionExtensions
                     (_nonTypedServiceTypes ??= []).Add(descriptor.ServiceType);
                 }
 
+                // Best effort for descriptors that cannot be indexed by implementation type (for
+                // example factory or instance registrations): still surface a lifetime conflict
+                // instead of silently keeping the first registration.
+                ThrowIfLifetimeConflict(descriptor);
                 _services.TryAddEnumerable(descriptor);
                 return;
             }
 
             var key = (descriptor.ServiceType, implementationType);
-            if (_typedDescriptors.ContainsKey(key))
+            if (_typedDescriptors.TryGetValue(key, out var existingLifetime))
             {
+                if (existingLifetime != descriptor.Lifetime)
+                {
+                    ThrowConflictingRegistrationLifetime(descriptor, implementationType, existingLifetime);
+                }
+
                 return;
             }
 
             _typedDescriptors.Add(key, descriptor.Lifetime);
             _services.Add(descriptor);
+        }
+
+        private void ThrowIfLifetimeConflict(ServiceDescriptor descriptor)
+        {
+            if (descriptor.IsKeyedService)
+            {
+                return;
+            }
+
+            var implementationType = GetDescriptorImplementationType(descriptor);
+            if (implementationType is null ||
+                implementationType == typeof(object) ||
+                implementationType == descriptor.ServiceType)
+            {
+                return;
+            }
+
+            for (var i = _services.Count - 1; i >= 0; i--)
+            {
+                var existing = _services[i];
+                if (!existing.IsKeyedService &&
+                    existing.ServiceType == descriptor.ServiceType &&
+                    GetDescriptorImplementationType(existing) == implementationType)
+                {
+                    if (existing.Lifetime != descriptor.Lifetime)
+                    {
+                        ThrowConflictingRegistrationLifetime(descriptor, implementationType, existing.Lifetime);
+                    }
+
+                    return;
+                }
+            }
         }
 
         public void AddBehaviorDescriptor(ServiceDescriptor behavior)
@@ -422,7 +496,7 @@ public static class ServiceCollectionExtensions
                 ? options.RequireScopedMediator
                 : existing.RequireScopedMediator;
 
-            var validationRequested = existing.ValidationRequested || options.ValidateOnBuild;
+            var validationRequested = existing.ValidationRequested || options.ValidateOnBuild || services.Any(d => !d.IsKeyedService && d.ServiceType == typeof(ValidationRequestedMarker));
             var configuration = new MediatorConfiguration(
                 strategy,
                 mergedHandlers,
@@ -445,7 +519,7 @@ public static class ServiceCollectionExtensions
             options.NotificationPublishStrategy,
             customOpenGenericRequestHandlers,
             options.OpenGenericResolutionCacheCapacity,
-            options.ValidateOnBuild,
+            options.ValidateOnBuild || services.Any(d => !d.IsKeyedService && d.ServiceType == typeof(ValidationRequestedMarker)),
             options.RequireScopedMediator,
             options.HasCustomRequireScopedMediator,
             generated?.RequestWrappers,

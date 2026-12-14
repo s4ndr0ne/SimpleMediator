@@ -29,18 +29,21 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
 
         return GetOrAddSlow(
             key,
-            () => new Lazy<object>(factory, LazyThreadSafetyMode.ExecutionAndPublication));
+            () => new Lazy<object>(factory, LazyThreadSafetyMode.ExecutionAndPublication),
+            out _);
     }
 
     public object GetOrAdd(
         (Type ServiceKind, Type Implementation, Type Request, Type Response) key,
         ObjectFactory factory,
-        IServiceProvider serviceProvider)
+        IServiceProvider serviceProvider,
+        out bool created)
     {
         ThrowHelper.ThrowIfDisposed(_disposed, this);
         if (_instances.TryGetValue(key, out var existing))
         {
             ThrowHelper.ThrowIfDisposed(_disposed, this);
+            created = false;
             return existing;
         }
 
@@ -48,12 +51,14 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
             key,
             () => new Lazy<object>(
                 () => factory(serviceProvider, arguments: null),
-                LazyThreadSafetyMode.ExecutionAndPublication));
+                LazyThreadSafetyMode.ExecutionAndPublication),
+            out created);
     }
 
     private object GetOrAddSlow(
         (Type ServiceKind, Type Implementation, Type Request, Type Response) key,
-        Func<Lazy<object>> createLazy)
+        Func<Lazy<object>> createLazy,
+        out bool created)
     {
         Lazy<object>? lazy;
         lock (_gate)
@@ -61,6 +66,7 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
             ThrowHelper.ThrowIfDisposed(_disposed, this);
             if (_instances.TryGetValue(key, out var existing))
             {
+                created = false;
                 return existing;
             }
 
@@ -72,10 +78,10 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
             }
         }
 
-        object created;
+        object createdInstance;
         try
         {
-            created = lazy.Value;
+            createdInstance = lazy.Value;
         }
         catch
         {
@@ -108,32 +114,39 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
             {
                 if (_instances.TryGetValue(key, out var existing))
                 {
+                    // The single-flight lazy produced the instance already published by the
+                    // winner; hand it back without disposing it (it is the same object).
+                    created = false;
                     return existing;
                 }
 
-                _ = _instances.TryAdd(key, created);
-                return created;
+                _ = _instances.TryAdd(key, createdInstance);
+                created = true;
+                return createdInstance;
             }
         }
 
         if (disposeOrphan)
         {
-            DisposeOrphanInstance(created);
+            DisposeOrphanInstance(createdInstance);
         }
 
         ThrowHelper.ThrowIfDisposed(true, this);
+        created = false;
         return null!;
     }
 
     private static void DisposeOrphanInstance(object instance)
     {
+        // Match Microsoft DI's synchronous disposal order: IDisposable wins over IAsyncDisposable
+        // when an instance implements both, so the synchronous path stays deterministic.
         switch (instance)
         {
-            case IAsyncDisposable asyncDisposable:
-                DisposeAsyncSync(asyncDisposable);
-                break;
             case IDisposable disposable:
                 disposable.Dispose();
+                break;
+            case IAsyncDisposable asyncDisposable:
+                DisposeAsyncSync(asyncDisposable);
                 break;
         }
     }
@@ -160,99 +173,35 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
 
     public void Dispose()
     {
-        object[] instances;
+        // Ownership of handler disposal belongs to the OpenGenericHandlerDisposer, which is
+        // captured by DI *after* the handler's constructor dependencies so that reverse-order
+        // disposal tears the handler down before the services it depends on. The store only
+        // releases its cache here.
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
-            if (_instances.IsEmpty)
-            {
-                return;
-            }
-
-            instances = _instances.Values.ToArray();
             _instances.Clear();
-        }
-
-        List<Exception>? disposalExceptions = null;
-        foreach (var instance in instances)
-        {
-            try
-            {
-                switch (instance)
-                {
-                    case IAsyncDisposable asyncDisposable:
-                        DisposeAsyncSync(asyncDisposable);
-                        break;
-                    case IDisposable disposable:
-                        disposable.Dispose();
-                        break;
-                }
-            }
-            catch (Exception exception)
-            {
-                (disposalExceptions ??= new List<Exception>()).Add(exception);
-            }
-        }
-
-        if (disposalExceptions is { Count: 1 })
-        {
-            ExceptionDispatchInfo.Capture(disposalExceptions[0]).Throw();
-        }
-
-        if (disposalExceptions is { Count: > 1 })
-        {
-            throw new AggregateException("One or more open-generic request handlers failed during disposal.", disposalExceptions);
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        object[] instances;
-        lock (_gate)
-        {
-            if (_disposed) return;
-            _disposed = true;
-            instances = _instances.Values.ToArray();
-            _instances.Clear();
-        }
-
-        List<Exception>? disposalExceptions = null;
-        foreach (var instance in instances)
-        {
-            try
-            {
-                switch (instance)
-                {
-                    case IAsyncDisposable asyncDisposable:
-                        await asyncDisposable.DisposeAsync().ConfigureAwait(false);
-                        break;
-                    case IDisposable disposable:
-                        disposable.Dispose();
-                        break;
-                }
-            }
-            catch (Exception exception)
-            {
-                (disposalExceptions ??= new List<Exception>()).Add(exception);
-            }
-        }
-
-        if (disposalExceptions is { Count: 1 })
-        {
-            ExceptionDispatchInfo.Capture(disposalExceptions[0]).Throw();
-        }
-
-        if (disposalExceptions is { Count: > 1 })
-        {
-            throw new AggregateException("One or more open-generic request handlers failed during disposal.", disposalExceptions);
-        }
+        Dispose();
+        return default;
     }
 }
 
 /// <summary>
 /// Holds custom-mapped open-generic request handlers for the lifetime of a DI scope.
 /// </summary>
+/// <remarks>
+/// Disposal of the handlers it caches is owned by <see cref="ScopedOpenGenericHandlerDisposer"/>,
+/// which is resolved after the handler has been activated. That ordering matters because Microsoft
+/// DI disposes scoped services in reverse creation order: the disposer (captured last) is disposed
+/// before the handler's constructor dependencies (captured first), so the handler is torn down
+/// before the services it captured.
+/// </remarks>
 internal sealed class OpenGenericScopedLifetimeStore : OpenGenericLifetimeStore
 {
 }
@@ -273,4 +222,175 @@ internal sealed class OpenGenericSingletonLifetimeStore : OpenGenericLifetimeSto
         => RootProvider = rootProvider ?? throw new ArgumentNullException(nameof(rootProvider));
 
     public IServiceProvider RootProvider { get; }
+}
+
+/// <summary>
+/// Owns disposal of custom-mapped open-generic handlers for one DI lifetime.
+/// </summary>
+/// <remarks>
+/// The disposer is registered as a transient service so that a fresh instance is captured by the
+/// container <em>after</em> each handler's constructor dependencies. Reverse-order scope disposal
+/// therefore disposes the handler before those dependencies, which is what Microsoft DI does for a
+/// container-owned service. One disposer instance tracks the handlers created from a single
+/// activation, and is disposed together with the scope (scoped lifetime) or the root provider
+/// (singleton lifetime).
+/// </remarks>
+internal abstract class OpenGenericHandlerDisposer : IDisposable, IAsyncDisposable
+{
+    private readonly object _gate = new();
+    private readonly List<object> _instances = new();
+    private bool _disposed;
+
+    /// <summary>Takes ownership of <paramref name="instance"/> and disposes it with the scope.</summary>
+    public void Track(object instance)
+    {
+        lock (_gate)
+        {
+            if (!_disposed)
+            {
+                _instances.Add(instance);
+                return;
+            }
+        }
+
+        // The scope was disposed before the handler could be tracked: dispose it immediately so
+        // the instance does not leak.
+        DisposeInstance(instance);
+    }
+
+    /// <summary>
+    /// Resolves <typeparamref name="TDisposer"/> from <paramref name="provider"/> and tracks
+    /// <paramref name="instance"/>. If the provider is already disposed (for example due to
+    /// concurrent scope disposal), <paramref name="instance"/> is disposed immediately so it does
+    /// not leak.
+    /// </summary>
+    internal static void TrackOrDispose<TDisposer>(IServiceProvider provider, object instance)
+        where TDisposer : OpenGenericHandlerDisposer
+    {
+        if (instance is not (IDisposable or IAsyncDisposable))
+        {
+            return;
+        }
+
+        try
+        {
+            provider.GetRequiredService<TDisposer>().Track(instance);
+        }
+        catch
+        {
+            DisposeInstance(instance);
+            throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        object[] instances;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_instances.Count == 0) return;
+            instances = _instances.ToArray();
+            _instances.Clear();
+        }
+
+        List<Exception>? disposalExceptions = null;
+        // Reverse creation order, matching DI's own disposal order.
+        for (var i = instances.Length - 1; i >= 0; i--)
+        {
+            try
+            {
+                switch (instances[i])
+                {
+                    case IDisposable disposable:
+                        disposable.Dispose();
+                        break;
+                    case IAsyncDisposable asyncDisposable:
+                        OpenGenericLifetimeStore.DisposeAsyncSync(asyncDisposable);
+                        break;
+                }
+            }
+            catch (Exception exception)
+            {
+                (disposalExceptions ??= new List<Exception>()).Add(exception);
+            }
+        }
+
+        ThrowIfDisposalFailed(disposalExceptions);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        object[] instances;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_instances.Count == 0) return;
+            instances = _instances.ToArray();
+            _instances.Clear();
+        }
+
+        List<Exception>? disposalExceptions = null;
+        for (var i = instances.Length - 1; i >= 0; i--)
+        {
+            try
+            {
+                switch (instances[i])
+                {
+                    case IAsyncDisposable asyncDisposable:
+                        await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+                        break;
+                    case IDisposable disposable:
+                        disposable.Dispose();
+                        break;
+                }
+            }
+            catch (Exception exception)
+            {
+                (disposalExceptions ??= new List<Exception>()).Add(exception);
+            }
+        }
+
+        ThrowIfDisposalFailed(disposalExceptions);
+    }
+
+    private static void DisposeInstance(object instance)
+    {
+        switch (instance)
+        {
+            case IDisposable disposable:
+                disposable.Dispose();
+                break;
+            case IAsyncDisposable asyncDisposable:
+                OpenGenericLifetimeStore.DisposeAsyncSync(asyncDisposable);
+                break;
+        }
+    }
+
+    private static void ThrowIfDisposalFailed(List<Exception>? disposalExceptions)
+    {
+        if (disposalExceptions is { Count: 1 })
+        {
+            ExceptionDispatchInfo.Capture(disposalExceptions[0]).Throw();
+        }
+
+        if (disposalExceptions is { Count: > 1 })
+        {
+            throw new AggregateException(
+                "One or more open-generic request handlers failed during disposal.",
+                disposalExceptions);
+        }
+    }
+}
+
+/// <summary>Disposer for handlers created inside a DI scope.</summary>
+internal sealed class ScopedOpenGenericHandlerDisposer : OpenGenericHandlerDisposer
+{
+}
+
+/// <summary>Disposer for handlers created from the root provider.</summary>
+internal sealed class SingletonOpenGenericHandlerDisposer : OpenGenericHandlerDisposer
+{
 }

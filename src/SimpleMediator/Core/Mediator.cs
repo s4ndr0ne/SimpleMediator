@@ -174,7 +174,11 @@ public class Mediator : IMediator
     /// <inheritdoc />
     public Task Publish<TNotification>(TNotification notification, CancellationToken cancellationToken = default) where TNotification : INotification
     {
-        ThrowHelper.ThrowIfNull(notification);
+        // Value types cannot be null, so avoid boxing in ThrowHelper.ThrowIfNull(object?)
+        if (!typeof(TNotification).IsValueType)
+        {
+            ThrowHelper.ThrowIfNull(notification);
+        }
 
         if (typeof(TNotification).IsValueType)
         {

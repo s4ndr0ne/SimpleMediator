@@ -17,6 +17,57 @@ internal sealed class ModelBuilder
 
     private static readonly SymbolDisplayFormat TypeFormat = SymbolDisplayFormat.FullyQualifiedFormat;
 
+    private sealed class SymbolPairComparer : IEqualityComparer<(ITypeSymbol First, ITypeSymbol Second)>
+    {
+        public static readonly SymbolPairComparer Instance = new();
+
+        public bool Equals((ITypeSymbol First, ITypeSymbol Second) x, (ITypeSymbol First, ITypeSymbol Second) y)
+            => SymbolEqualityComparer.Default.Equals(x.First, y.First) &&
+               SymbolEqualityComparer.Default.Equals(x.Second, y.Second);
+
+        public int GetHashCode((ITypeSymbol First, ITypeSymbol Second) obj)
+        {
+            unchecked
+            {
+                return (SymbolEqualityComparer.Default.GetHashCode(obj.First) * 397) ^
+                       SymbolEqualityComparer.Default.GetHashCode(obj.Second);
+            }
+        }
+    }
+
+    private readonly struct MessageHandlerKey : IEquatable<MessageHandlerKey>
+    {
+        public MessageHandlerKey(bool isStream, ITypeSymbol request, ITypeSymbol response)
+        {
+            IsStream = isStream;
+            Request = request;
+            Response = response;
+        }
+
+        public bool IsStream { get; }
+
+        public ITypeSymbol Request { get; }
+
+        public ITypeSymbol Response { get; }
+
+        public bool Equals(MessageHandlerKey other)
+            => IsStream == other.IsStream &&
+               SymbolEqualityComparer.Default.Equals(Request, other.Request) &&
+               SymbolEqualityComparer.Default.Equals(Response, other.Response);
+
+        public override bool Equals(object? obj) => obj is MessageHandlerKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                var hash = SymbolEqualityComparer.Default.GetHashCode(Request);
+                hash = (hash * 397) ^ SymbolEqualityComparer.Default.GetHashCode(Response);
+                return (hash * 397) ^ (IsStream ? 1 : 0);
+            }
+        }
+    }
+
     private readonly Compilation _compilation;
     private readonly KnownSymbols _known;
     private readonly CancellationToken _cancellationToken;
@@ -31,14 +82,14 @@ internal sealed class ModelBuilder
     private readonly HashSet<IAssemblySymbol> _registeredAssemblies = new(SymbolEqualityComparer.Default);
     private readonly HashSet<IAssemblySymbol> _assembliesWithFilters = new(SymbolEqualityComparer.Default);
 
-    private readonly Dictionary<string, (INamedTypeSymbol Request, ITypeSymbol Response)> _requests = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, (INamedTypeSymbol Request, ITypeSymbol Response)> _streamRequests = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, INamedTypeSymbol> _notifications = new(StringComparer.Ordinal);
+    private readonly Dictionary<(ITypeSymbol First, ITypeSymbol Second), (INamedTypeSymbol Request, ITypeSymbol Response)> _requests = new(SymbolPairComparer.Instance);
+    private readonly Dictionary<(ITypeSymbol First, ITypeSymbol Second), (INamedTypeSymbol Request, ITypeSymbol Response)> _streamRequests = new(SymbolPairComparer.Instance);
+    private readonly Dictionary<INamedTypeSymbol, INamedTypeSymbol> _notifications = new(SymbolEqualityComparer.Default);
     private readonly HashSet<INamedTypeSymbol> _reportedInaccessible = new(SymbolEqualityComparer.Default);
 
     // Handler types per scanned assembly; behaviors across all sources (the runtime selects by AddBehavior).
     private readonly Dictionary<IAssemblySymbol, List<INamedTypeSymbol>> _handlerTypes = new(SymbolEqualityComparer.Default);
-    private readonly List<(INamedTypeSymbol Service, string Implementation, IAssemblySymbol Assembly)> _moduleClosedRequestHandlers = [];
+    private readonly List<(INamedTypeSymbol Service, INamedTypeSymbol Implementation, IAssemblySymbol Assembly)> _moduleClosedRequestHandlers = [];
     private readonly List<INamedTypeSymbol> _behaviorTypes = [];
     private readonly HashSet<INamedTypeSymbol> _behaviorSet = new(SymbolEqualityComparer.Default);
     private readonly List<string> _chainedModuleCalls = [];
@@ -522,7 +573,7 @@ internal sealed class ModelBuilder
                                  KnownSymbols.Equal(implemented.OriginalDefinition, _known.StreamRequestHandler)) &&
                                 IsAccessible(implemented, report: false))
                             {
-                                _moduleClosedRequestHandlers.Add((implemented, Render(type), assembly));
+                                _moduleClosedRequestHandlers.Add((implemented, type, assembly));
                             }
                         }
                     }
@@ -626,7 +677,7 @@ internal sealed class ModelBuilder
             if (KnownSymbols.Equal(implemented.OriginalDefinition, _known.Request))
             {
                 var response = implemented.TypeArguments[0];
-                var key = Render(message) + "|" + Render(response);
+                var key = ((ITypeSymbol)message, response);
                 if (!_requests.ContainsKey(key))
                 {
                     _requests.Add(key, (message, response));
@@ -635,7 +686,7 @@ internal sealed class ModelBuilder
             else if (KnownSymbols.Equal(implemented.OriginalDefinition, _known.StreamRequest))
             {
                 var response = implemented.TypeArguments[0];
-                var key = Render(message) + "|" + Render(response);
+                var key = ((ITypeSymbol)message, response);
                 if (!_streamRequests.ContainsKey(key))
                 {
                     _streamRequests.Add(key, (message, response));
@@ -643,7 +694,7 @@ internal sealed class ModelBuilder
             }
             else if (KnownSymbols.Equal(implemented, _known.Notification))
             {
-                _notifications[Render(message)] = message;
+                _notifications[message] = message;
             }
         }
     }
@@ -651,7 +702,7 @@ internal sealed class ModelBuilder
     private List<Registration> BuildHandlers()
     {
         var registrations = new List<Registration>();
-        var requestHandlers = new Dictionary<string, (INamedTypeSymbol Service, List<(string Implementation, Location? Location, IAssemblySymbol Assembly)> Implementations)>(StringComparer.Ordinal);
+        var requestHandlers = new Dictionary<MessageHandlerKey, (INamedTypeSymbol Service, List<(string Implementation, INamedTypeSymbol ImplementationType, Location? Location, IAssemblySymbol Assembly)> Implementations)>();
 
         foreach (var assembly in _assemblyOrder)
         {
@@ -689,7 +740,7 @@ internal sealed class ModelBuilder
                 }
 
                 foreach (var (service, implementation) in closedRegistrations
-                             .GroupBy(pair => (Service: Render(pair.Service), Implementation: Render(pair.Implementation)))
+                             .GroupBy(pair => ((ITypeSymbol)pair.Service, (ITypeSymbol)pair.Implementation), SymbolPairComparer.Instance)
                              .Select(group => group.First())
                              .OrderBy(pair => Render(pair.Service), StringComparer.Ordinal))
                 {
@@ -701,9 +752,10 @@ internal sealed class ModelBuilder
                         KnownSymbols.Equal(service.OriginalDefinition, _known.ValueTaskRequestHandler) ||
                         KnownSymbols.Equal(service.OriginalDefinition, _known.StreamRequestHandler))
                     {
-                        var handlerKey = KnownSymbols.Equal(service.OriginalDefinition, _known.StreamRequestHandler)
-                            ? "stream|" + Render(service.TypeArguments[0]) + "|" + Render(service.TypeArguments[1])
-                            : "request|" + Render(service.TypeArguments[0]) + "|" + Render(service.TypeArguments[1]);
+                        var handlerKey = new MessageHandlerKey(
+                            KnownSymbols.Equal(service.OriginalDefinition, _known.StreamRequestHandler),
+                            service.TypeArguments[0],
+                            service.TypeArguments[1]);
                         if (!requestHandlers.TryGetValue(handlerKey, out var entry))
                         {
                             entry = (service, []);
@@ -713,6 +765,7 @@ internal sealed class ModelBuilder
                         var implementations = entry.Implementations;
 
                         implementations.Add((renderedImplementation,
+                            implementation,
                             GetLocalSourceLocation(type),
                             type.ContainingAssembly!));
                     }
@@ -720,25 +773,24 @@ internal sealed class ModelBuilder
             }
         }
 
-        foreach (var (service, renderedImplementation, moduleAssembly) in _moduleClosedRequestHandlers)
+        foreach (var (service, implementation, moduleAssembly) in _moduleClosedRequestHandlers)
         {
-            var handlerKey = KnownSymbols.Equal(service.OriginalDefinition, _known.StreamRequestHandler)
-                ? "stream|" + Render(service.TypeArguments[0]) + "|" + Render(service.TypeArguments[1])
-                : "request|" + Render(service.TypeArguments[0]) + "|" + Render(service.TypeArguments[1]);
+            var isStream = KnownSymbols.Equal(service.OriginalDefinition, _known.StreamRequestHandler);
+            var handlerKey = new MessageHandlerKey(isStream, service.TypeArguments[0], service.TypeArguments[1]);
             if (!requestHandlers.TryGetValue(handlerKey, out var entry))
             {
                 entry = (service, []);
                 requestHandlers.Add(handlerKey, entry);
             }
 
-            if (!entry.Implementations.Any(existing => string.Equals(existing.Implementation, renderedImplementation, StringComparison.Ordinal)))
+            if (!entry.Implementations.Any(existing => SymbolEqualityComparer.Default.Equals(existing.ImplementationType, implementation)))
             {
-                entry.Implementations.Add((renderedImplementation, null, moduleAssembly));
+                entry.Implementations.Add((Render(implementation), implementation, null, moduleAssembly));
             }
         }
 
         foreach (var entry in requestHandlers
-                     .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                     .OrderBy(pair => Render(pair.Value.Service), StringComparer.Ordinal)
                      .Select(pair => pair.Value))
         {
             var reportableImplementations = entry.Implementations
@@ -797,9 +849,9 @@ internal sealed class ModelBuilder
             }
 
             registrations.AddRange(closedRegistrations
-                .Select(pair => new Registration(Render(pair.Service), Render(pair.Implementation), key))
-                .GroupBy(registration => registration.Service + "|" + registration.Implementation, StringComparer.Ordinal)
+                .GroupBy(pair => ((ITypeSymbol)pair.Service, (ITypeSymbol)pair.Implementation), SymbolPairComparer.Instance)
                 .Select(group => group.First())
+                .Select(pair => new Registration(Render(pair.Service), Render(pair.Implementation), key))
                 .OrderBy(registration => registration.Service, StringComparer.Ordinal));
         }
 
@@ -996,7 +1048,8 @@ internal sealed class ModelBuilder
 
         // The chosen parameterless constructor must set the required members (CS9040). A struct's
         // implicit parameterless constructor cannot, so it never satisfies new() in that case.
-        return named.InstanceConstructors.Any(constructor =>
+        // Abstract types can have required members but cannot be instantiated.
+        return !named.IsAbstract && named.InstanceConstructors.Any(constructor =>
             constructor.Parameters.Length == 0 &&
             constructor.DeclaredAccessibility == Accessibility.Public &&
             HasSetsRequiredMembersAttribute(constructor));
