@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [4.4.1] - 2026-12-14
+## [4.5.0] - 2026-12-14
 
 ### Added
 - **`RequestHandlerResolutionException.IsResolutionError`:** distinguishes framework-raised handler selection/wiring failures (`IsResolutionError == true`, which bypass `IRequestExceptionHandler<,>`) from user code throwing `RequestHandlerResolutionException` directly (`IsResolutionError == false`, which is routed to exception handlers like any other request failure).
