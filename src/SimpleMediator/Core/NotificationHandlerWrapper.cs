@@ -16,7 +16,10 @@ internal class NotificationHandlerWrapperImpl<TNotification> : NotificationHandl
 {
     private readonly MediatorConfiguration? _configuration;
     private readonly BehaviorOrderCache _behaviorOrder = new();
+    // 0 = unknown, 1 = none, 2 = single, 3 = multiple
+    private volatile int _handlerState;
     private volatile int _behaviorState;
+    // 0 = unknown, 1 = none, 2 = present
     private volatile int _customPublisherState;
 
     public NotificationHandlerWrapperImpl()
@@ -64,7 +67,30 @@ internal class NotificationHandlerWrapperImpl<TNotification> : NotificationHandl
         MediatorConfiguration? configuration,
         CancellationToken cancellationToken)
     {
-        var handlers = serviceProvider.GetServices<INotificationHandler<TNotification>>();
+        // Fast path when no custom publisher and no notification behaviors are registered.
+        if (_customPublisherState == 1 && _behaviorState == 1)
+        {
+            var handlerState = _handlerState;
+            if (handlerState == 1)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (handlerState == 2)
+            {
+                var singleHandler = serviceProvider.GetService<INotificationHandler<TNotification>>();
+                if (singleHandler is not null)
+                {
+                    return InvokeSafely(singleHandler, typed, cancellationToken);
+                }
+
+                // A constrained open-generic handler registered after the matching handler causes
+                // GetService<T>() to return null; demote to full GetServices<T>() resolution.
+                _handlerState = 3;
+            }
+        }
+
+        var handlers = ResolveHandlers(serviceProvider);
         INotificationPublisher? customPublisher = null;
         if (_customPublisherState != 1)
         {
@@ -77,17 +103,52 @@ internal class NotificationHandlerWrapperImpl<TNotification> : NotificationHandl
 
         var strategy = configuration?.NotificationPublishStrategy ?? NotificationPublishStrategy.Sequential;
 
-        if (_behaviorState != 1)
+        var behaviorState = _behaviorState;
+        if (behaviorState == 2)
+        {
+            var singleBehavior = serviceProvider.GetService<INotificationBehavior<TNotification>>();
+            if (singleBehavior is not null)
+            {
+                return ExecuteWithSingleBehavior(
+                    typed,
+                    handlers,
+                    customPublisher,
+                    strategy,
+                    singleBehavior,
+                    cancellationToken);
+            }
+
+            _behaviorState = 3;
+            behaviorState = 3;
+        }
+
+        if (behaviorState != 1)
         {
             var behaviors = serviceProvider.GetServices<INotificationBehavior<TNotification>>();
             var behaviorList = behaviors as IReadOnlyList<INotificationBehavior<TNotification>>
                                ?? behaviors.ToArray();
-            if (_behaviorState == 0)
+            if (behaviorState == 0)
             {
-                _behaviorState = behaviorList.Count == 0 ? 1 : 2;
+                _behaviorState = behaviorList.Count switch
+                {
+                    0 => 1,
+                    1 => 2,
+                    _ => 3
+                };
             }
 
-            if (behaviorList.Count > 0)
+            if (behaviorList.Count == 1)
+            {
+                return ExecuteWithSingleBehavior(
+                    typed,
+                    handlers,
+                    customPublisher,
+                    strategy,
+                    behaviorList[0],
+                    cancellationToken);
+            }
+
+            if (behaviorList.Count > 1)
             {
                 return ExecuteWithBehaviors(
                     typed,
@@ -103,6 +164,55 @@ internal class NotificationHandlerWrapperImpl<TNotification> : NotificationHandl
         return PublishCore(handlers, typed, customPublisher, strategy, cancellationToken);
     }
 
+    private IEnumerable<INotificationHandler<TNotification>> ResolveHandlers(IServiceProvider serviceProvider)
+    {
+        var handlerState = _handlerState;
+        if (handlerState == 1)
+        {
+            return Array.Empty<INotificationHandler<TNotification>>();
+        }
+
+        var handlers = serviceProvider.GetServices<INotificationHandler<TNotification>>();
+        if (handlerState == 0)
+        {
+            if (handlers is IReadOnlyList<INotificationHandler<TNotification>> list)
+            {
+                _handlerState = list.Count switch
+                {
+                    0 => 1,
+                    1 => 2,
+                    _ => 3
+                };
+            }
+            else
+            {
+                var array = handlers.ToArray();
+                _handlerState = array.Length switch
+                {
+                    0 => 1,
+                    1 => 2,
+                    _ => 3
+                };
+                return array;
+            }
+        }
+
+        return handlers;
+    }
+
+    private static Task ExecuteWithSingleBehavior(
+        TNotification notification,
+        IEnumerable<INotificationHandler<TNotification>> handlers,
+        INotificationPublisher? customPublisher,
+        NotificationPublishStrategy strategy,
+        INotificationBehavior<TNotification> behavior,
+        CancellationToken cancellationToken)
+    {
+        NotificationHandlerDelegate next = new TerminalNotificationStep(handlers, notification, customPublisher, strategy).Invoke;
+        return behavior.Handle(notification, next, cancellationToken)
+               ?? throw RequestHandlerPipeline.NullTaskException(behavior);
+    }
+
     private static Task ExecuteWithBehaviors(
         TNotification notification,
         IEnumerable<INotificationHandler<TNotification>> handlers,
@@ -112,21 +222,38 @@ internal class NotificationHandlerWrapperImpl<TNotification> : NotificationHandl
         int[] behaviorOrder,
         CancellationToken cancellationToken)
     {
-        NotificationHandlerDelegate aggregate = ct =>
-            PublishCore(handlers, notification, customPublisher, strategy, ct);
+        NotificationHandlerDelegate aggregate = new TerminalNotificationStep(handlers, notification, customPublisher, strategy).Invoke;
 
         var lastIndex = behaviorOrder.Length - 1;
         for (var index = 0; index < lastIndex; index++)
         {
             var behavior = behaviors[behaviorOrder[index]];
-            var next = aggregate;
-            aggregate = ct => behavior.Handle(notification, next, ct)
-                              ?? throw RequestHandlerPipeline.NullTaskException(behavior);
+            aggregate = new NotificationBehaviorStep(notification, behavior, aggregate).Invoke;
         }
 
         var outermost = behaviors[behaviorOrder[lastIndex]];
         return outermost.Handle(notification, aggregate, cancellationToken)
                ?? throw RequestHandlerPipeline.NullTaskException(outermost);
+    }
+
+    private sealed class TerminalNotificationStep(
+        IEnumerable<INotificationHandler<TNotification>> handlers,
+        TNotification notification,
+        INotificationPublisher? customPublisher,
+        NotificationPublishStrategy strategy)
+    {
+        public Task Invoke(CancellationToken ct)
+            => PublishCore(handlers, notification, customPublisher, strategy, ct);
+    }
+
+    private sealed class NotificationBehaviorStep(
+        TNotification notification,
+        INotificationBehavior<TNotification> behavior,
+        NotificationHandlerDelegate next)
+    {
+        public Task Invoke(CancellationToken ct)
+            => behavior.Handle(notification, next, ct)
+               ?? throw RequestHandlerPipeline.NullTaskException(behavior);
     }
 
     private static Task PublishCore(

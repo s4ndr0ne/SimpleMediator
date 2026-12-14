@@ -575,19 +575,14 @@ internal static class MediatorRegistrationValidator
                     $"Open-generic implementation '{implementationType.FullName}' cannot be registered for closed service '{descriptor.ServiceType.FullName}'.");
             }
 
-            var implementedInterface = OpenGenericRegistrationRules.FindImplementedInterface(
-                implementationType,
-                serviceDefinition);
-
-            if (implementedInterface is null)
+            if (OpenGenericRegistrationRules.FindImplementedInterface(implementationType, serviceDefinition) is null)
             {
                 throw new InvalidOperationException(
                     $"Open-generic implementation '{implementationType.FullName}' does not implement '{serviceDefinition.FullName}'.");
             }
 
-            if (!OpenGenericRegistrationRules.CanRegisterWithNativeResolution(
+            if (!OpenGenericRegistrationRules.CanRegisterAnyWithNativeResolution(
                     implementationType,
-                    implementedInterface,
                     serviceDefinition))
             {
                 throw new InvalidOperationException(
@@ -648,26 +643,44 @@ internal static class MediatorRegistrationValidator
                     $"Handler or behavior implementation '{implementationType.FullName}' must expose a public constructor.");
             }
 
-            // Value types (with an explicit public constructor) and classes with multiple public
-            // constructors (without [ActivatorUtilitiesConstructor]) are valid in Microsoft DI,
-            // whereas ActivatorUtilities.CreateFactory(type, Type.EmptyTypes) rejects both
-            // (it does not box value-type return expressions and cannot disambiguate multi-ctor types).
-            if (implementationType.IsValueType ||
-                (publicCtors.Length > 1 &&
-                 !publicCtors.Any(static c => c.IsDefined(typeof(ActivatorUtilitiesConstructorAttribute), inherit: false))))
+            // Validate activation shape directly via reflection instead of calling
+            // ActivatorUtilities.CreateFactory, which compiles and discards an Expression Tree
+            // for every closed handler on every AddSimpleMediator call.
+            ConstructorInfo? markedCtor = null;
+            var markedCtorCount = 0;
+            for (var i = 0; i < publicCtors.Length; i++)
             {
-                continue;
+                if (publicCtors[i].IsDefined(typeof(ActivatorUtilitiesConstructorAttribute), inherit: false))
+                {
+                    markedCtor = publicCtors[i];
+                    markedCtorCount++;
+                }
             }
 
-            try
-            {
-                _ = ActivatorUtilities.CreateFactory(implementationType, Type.EmptyTypes);
-            }
-            catch (Exception exception)
+            if (markedCtorCount > 1)
             {
                 throw new InvalidOperationException(
-                    $"Handler or behavior implementation '{implementationType.FullName}' cannot be activated by Microsoft DI.",
-                    exception);
+                    $"Handler or behavior implementation '{implementationType.FullName}' cannot be activated by Microsoft DI: " +
+                    "multiple constructors are marked with '[ActivatorUtilitiesConstructor]'.");
+            }
+
+            if (!implementationType.IsValueType && (publicCtors.Length == 1 || markedCtorCount == 1))
+            {
+                var targetCtor = markedCtor ?? publicCtors[0];
+                foreach (var parameter in targetCtor.GetParameters())
+                {
+                    var parameterType = parameter.ParameterType;
+                    if (parameterType.IsByRef || parameterType.IsPointer
+#if !NETSTANDARD2_0
+                        || parameterType.IsByRefLike
+#endif
+                        )
+                    {
+                        throw new InvalidOperationException(
+                            $"Handler or behavior implementation '{implementationType.FullName}' cannot be activated by Microsoft DI: " +
+                            $"constructor parameter '{parameter.Name}' has unsupported type '{parameterType.FullName}'.");
+                    }
+                }
             }
         }
     }
@@ -697,6 +710,6 @@ internal static class MediatorRegistrationValidator
 
     private static MediatorConfiguration? GetConfiguration(IServiceCollection services)
         => services
-            .LastOrDefault(descriptor => descriptor.ServiceType == typeof(MediatorConfiguration))?
+            .LastOrDefault(descriptor => !descriptor.IsKeyedService && descriptor.ServiceType == typeof(MediatorConfiguration))?
             .ImplementationInstance as MediatorConfiguration;
 }

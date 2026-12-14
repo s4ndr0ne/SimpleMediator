@@ -979,9 +979,14 @@ internal sealed class ModelBuilder
     // members: the emitted code cannot set them, so there is nothing to close.
     private static bool SatisfiesNewConstraint(ITypeSymbol type)
     {
-        if (type is not INamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Struct } named)
+        if (type.TypeKind == TypeKind.Enum)
         {
             return true;
+        }
+
+        if (type is not INamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Struct } named)
+        {
+            return false;
         }
 
         if (!HasRequiredMembers(named))
@@ -1004,16 +1009,20 @@ internal sealed class ModelBuilder
                     constructor.Parameters.Length == 0 && constructor.DeclaredAccessibility == Accessibility.Public));
     }
 
-    // INamedTypeSymbol.HasRequiredMembers only covers classes; walk the members for structs.
+    // Walk the full base-type hierarchy so inherited required members are detected for classes
+    // as well as declared required members on structs.
     private static bool HasRequiredMembers(INamedTypeSymbol type)
     {
-        foreach (var member in type.GetMembers())
+        for (var current = type; current is not null; current = current.BaseType)
         {
-            switch (member)
+            foreach (var member in current.GetMembers())
             {
-                case IPropertySymbol { IsRequired: true }:
-                case IFieldSymbol { IsRequired: true }:
-                    return true;
+                switch (member)
+                {
+                    case IPropertySymbol { IsRequired: true }:
+                    case IFieldSymbol { IsRequired: true }:
+                        return true;
+                }
             }
         }
 

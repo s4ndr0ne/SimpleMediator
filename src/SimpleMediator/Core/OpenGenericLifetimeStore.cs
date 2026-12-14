@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
 using SimpleMediator.Infrastructure;
@@ -11,21 +12,19 @@ namespace SimpleMediator.Core;
 internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
 {
     private readonly object _gate = new();
-    private readonly Dictionary<(Type ServiceKind, Type Implementation, Type Request, Type Response), object> _instances = new();
+    private readonly ConcurrentDictionary<(Type ServiceKind, Type Implementation, Type Request, Type Response), object> _instances = new();
     private Dictionary<(Type ServiceKind, Type Implementation, Type Request, Type Response), Lazy<object>>? _inFlight;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public object GetOrAdd(
         (Type ServiceKind, Type Implementation, Type Request, Type Response) key,
         Func<object> factory)
     {
-        lock (_gate)
+        ThrowHelper.ThrowIfDisposed(_disposed, this);
+        if (_instances.TryGetValue(key, out var existing))
         {
             ThrowHelper.ThrowIfDisposed(_disposed, this);
-            if (_instances.TryGetValue(key, out var existing))
-            {
-                return existing;
-            }
+            return existing;
         }
 
         return GetOrAddSlow(
@@ -38,13 +37,11 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
         ObjectFactory factory,
         IServiceProvider serviceProvider)
     {
-        lock (_gate)
+        ThrowHelper.ThrowIfDisposed(_disposed, this);
+        if (_instances.TryGetValue(key, out var existing))
         {
             ThrowHelper.ThrowIfDisposed(_disposed, this);
-            if (_instances.TryGetValue(key, out var existing))
-            {
-                return existing;
-            }
+            return existing;
         }
 
         return GetOrAddSlow(
@@ -114,7 +111,7 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
                     return existing;
                 }
 
-                _instances.Add(key, created);
+                _ = _instances.TryAdd(key, created);
                 return created;
             }
         }
@@ -168,7 +165,7 @@ internal abstract class OpenGenericLifetimeStore : IDisposable, IAsyncDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            if (_instances.Count == 0)
+            if (_instances.IsEmpty)
             {
                 return;
             }

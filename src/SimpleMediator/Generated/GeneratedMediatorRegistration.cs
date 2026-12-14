@@ -63,10 +63,15 @@ public static class GeneratedMediatorRegistration
         // assembly's predicate, registered with the default lifetime.
         foreach (var assembly in options.Assemblies)
         {
-            options.AssemblyFilters.TryGetValue(assembly, out var filter);
-            foreach (var (declaredType, descriptor) in registry.Handlers)
+            if (!registry.HandlersByAssembly.TryGetValue(assembly, out var assemblyHandlers))
             {
-                if (declaredType.Assembly == assembly && (filter is null || filter(declaredType)))
+                continue;
+            }
+
+            options.AssemblyFilters.TryGetValue(assembly, out var filter);
+            foreach (var (declaredType, descriptor) in assemblyHandlers)
+            {
+                if (filter is null || filter(declaredType))
                 {
                     registrationIndex.TryAddEnumerable(descriptor(options.DefaultLifetime));
                 }

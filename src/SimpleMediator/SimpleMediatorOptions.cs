@@ -236,14 +236,8 @@ public class SimpleMediatorOptions
 
         if (behaviorType.IsGenericTypeDefinition)
         {
-            var pipelineInterface = OpenGenericRegistrationRules.FindImplementedInterface(
-                behaviorType,
-                serviceDefinition);
-
-            if (pipelineInterface is null ||
-                !OpenGenericRegistrationRules.CanRegisterWithNativeResolution(
+            if (!OpenGenericRegistrationRules.CanRegisterAnyWithNativeResolution(
                     behaviorType,
-                    pipelineInterface,
                     serviceDefinition))
             {
                 throw new ArgumentException(

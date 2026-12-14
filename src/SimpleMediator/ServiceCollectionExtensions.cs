@@ -110,7 +110,7 @@ public static class ServiceCollectionExtensions
         MediatorRegistrationValidator.Validate(services);
 
         var configuration = services
-            .LastOrDefault(descriptor => descriptor.ServiceType == typeof(MediatorConfiguration))?
+            .LastOrDefault(descriptor => !descriptor.IsKeyedService && descriptor.ServiceType == typeof(MediatorConfiguration))?
             .ImplementationInstance as MediatorConfiguration;
         configuration?.RequestValidation();
 
@@ -158,13 +158,53 @@ public static class ServiceCollectionExtensions
     private static void AddBehavior(ServiceRegistrationIndex registrationIndex, Type serviceType, Type behaviorType, ServiceLifetime lifetime)
         => registrationIndex.AddBehaviorDescriptor(new ServiceDescriptor(serviceType, behaviorType, lifetime));
 
+    internal static Type? GetDescriptorImplementationType(ServiceDescriptor descriptor)
+    {
+        if (descriptor.IsKeyedService)
+        {
+            return null;
+        }
+
+        if (descriptor.ImplementationType is not null)
+        {
+            return descriptor.ImplementationType;
+        }
+
+        if (descriptor.ImplementationInstance is not null)
+        {
+            return descriptor.ImplementationInstance.GetType();
+        }
+
+        if (descriptor.ImplementationFactory is not null)
+        {
+            var typeArguments = descriptor.ImplementationFactory.GetType().GenericTypeArguments;
+            if (typeArguments.Length == 2)
+            {
+                return typeArguments[1];
+            }
+        }
+
+        return null;
+    }
+
     internal static void AddBehaviorDescriptor(IServiceCollection services, ServiceDescriptor behavior)
     {
         // TryAddEnumerable keeps the FIRST registration for a (service type, implementation type)
         // pair and silently discards later ones, so the effective lifetime would otherwise depend on
         // module ordering. Detect the conflict before the descriptor is dropped.
-        var existing = services.LastOrDefault(descriptor =>
-            descriptor.ServiceType == behavior.ServiceType && descriptor.ImplementationType == behavior.ImplementationType);
+        var behaviorImplementationType = GetDescriptorImplementationType(behavior);
+        ServiceDescriptor? existing = null;
+        for (var i = services.Count - 1; i >= 0; i--)
+        {
+            var descriptor = services[i];
+            if (!descriptor.IsKeyedService &&
+                descriptor.ServiceType == behavior.ServiceType &&
+                GetDescriptorImplementationType(descriptor) == behaviorImplementationType)
+            {
+                existing = descriptor;
+                break;
+            }
+        }
 
         if (existing is not null && existing.Lifetime != behavior.Lifetime)
         {
@@ -318,7 +358,8 @@ public static class ServiceCollectionExtensions
     {
         var reflectionDispatch = generated is null;
 
-        var existingDescriptor = services.FirstOrDefault(descriptor => descriptor.ServiceType == typeof(MediatorConfiguration));
+        var existingDescriptor = services.FirstOrDefault(descriptor =>
+            !descriptor.IsKeyedService && descriptor.ServiceType == typeof(MediatorConfiguration));
 
         if (existingDescriptor?.ImplementationInstance is MediatorConfiguration existing)
         {
@@ -334,11 +375,38 @@ public static class ServiceCollectionExtensions
                 ? options.EnableTelemetry
                 : existing.EnableTelemetry;
 
-            var mergedHandlers = existing.CustomOpenGenericRequestHandlers
-                .Concat(customOpenGenericRequestHandlers)
-                .GroupBy(registration => registration.ImplementationType)
-                .Select(group => group.Last())
-                .ToList();
+            var mergedHandlers = new List<OpenGenericHandlerRegistration>(
+                existing.CustomOpenGenericRequestHandlers.Count + customOpenGenericRequestHandlers.Count);
+            var handlerLifetimes = new Dictionary<Type, ServiceLifetime>(
+                existing.CustomOpenGenericRequestHandlers.Count + customOpenGenericRequestHandlers.Count);
+
+            foreach (var registration in existing.CustomOpenGenericRequestHandlers)
+            {
+                if (!handlerLifetimes.ContainsKey(registration.ImplementationType))
+                {
+                    handlerLifetimes.Add(registration.ImplementationType, registration.Lifetime);
+                    mergedHandlers.Add(registration);
+                }
+            }
+
+            foreach (var registration in customOpenGenericRequestHandlers)
+            {
+                if (handlerLifetimes.TryGetValue(registration.ImplementationType, out var existingLifetime))
+                {
+                    if (existingLifetime != registration.Lifetime)
+                    {
+                        throw new InvalidOperationException(
+                            $"Open-generic request handler '{registration.ImplementationType.FullName}' is registered with conflicting " +
+                            $"lifetimes ({existingLifetime} and {registration.Lifetime}) across AddSimpleMediator calls. " +
+                            "Align DefaultLifetime across modules, or exclude the handler from one of the registrations.");
+                    }
+
+                    continue;
+                }
+
+                handlerLifetimes.Add(registration.ImplementationType, registration.Lifetime);
+                mergedHandlers.Add(registration);
+            }
 
             if (options.HasCustomRequireScopedMediator &&
                 existing.RequireScopedMediatorIsExplicit &&

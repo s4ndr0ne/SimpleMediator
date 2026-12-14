@@ -154,12 +154,41 @@ internal sealed class RequestHandlerWrapperImpl<TRequest, TResponse> : RequestHa
     {
         try
         {
-            var handler = Volatile.Read(ref _handlerResolutionState) == 1
-                ? serviceProvider.GetService<IRequestHandler<TRequest, TResponse>>()
-                  ?? DemoteAndResolveHandler(serviceProvider)
-                : RequestHandlerResolver.Resolve<TRequest, TResponse>(serviceProvider, _configuration, ref _handlerResolutionState).Handler;
-            var task = handler.Handle(typedRequest, cancellationToken)
+            var resolutionState = Volatile.Read(ref _handlerResolutionState);
+            Task<TResponse> task;
+            if (resolutionState == 1)
+            {
+                var handler = serviceProvider.GetService<IRequestHandler<TRequest, TResponse>>()
+                              ?? DemoteAndResolveHandler(serviceProvider);
+                task = handler.Handle(typedRequest, cancellationToken)
                        ?? throw RequestHandlerPipeline.NullTaskException(handler);
+            }
+            else if (resolutionState == 3)
+            {
+                var vtHandler = serviceProvider.GetService<IValueTaskRequestHandler<TRequest, TResponse>>();
+                if (vtHandler is not null)
+                {
+                    var vt = vtHandler.Handle(typedRequest, cancellationToken);
+                    if (vt.IsCompletedSuccessfully)
+                    {
+                        return Task.FromResult(vt.Result);
+                    }
+
+                    task = vt.AsTask();
+                }
+                else
+                {
+                    var handler = DemoteAndResolveHandler(serviceProvider);
+                    task = handler.Handle(typedRequest, cancellationToken)
+                           ?? throw RequestHandlerPipeline.NullTaskException(handler);
+                }
+            }
+            else
+            {
+                var handler = RequestHandlerResolver.Resolve<TRequest, TResponse>(serviceProvider, _configuration, ref _handlerResolutionState).Handler;
+                task = handler.Handle(typedRequest, cancellationToken)
+                       ?? throw RequestHandlerPipeline.NullTaskException(handler);
+            }
 
             if (task.Status == TaskStatus.RanToCompletion)
             {

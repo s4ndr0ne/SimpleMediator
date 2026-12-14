@@ -935,4 +935,75 @@ public sealed class GeneratorDriverTests
         Assert.Contains("SharedModule.EchoHandler<global::HostApp.HostDto>", hostRegistrations, StringComparison.Ordinal);
         Assert.Contains("HostApp.StructPingHandler", hostRegistrations, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void New_constraint_excludes_arrays_interfaces_and_delegates()
+    {
+        var result = Run(Composition + """
+            public enum Mode { A, B }
+            public sealed class ArrayReq : IRequest<string[]> { }
+            public sealed class InterfaceReq : IRequest<System.Collections.Generic.IReadOnlyList<int>> { }
+            public sealed class DelegateReq : IRequest<Action> { }
+            public sealed class EnumReq : IRequest<Mode> { }
+
+            public sealed class NewResponseBehavior<TRequest, TResponse> : IPipelineBehavior<TRequest, TResponse>
+                where TRequest : IRequest<TResponse>
+                where TResponse : new()
+            {
+                public Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken cancellationToken)
+                    => next(cancellationToken);
+            }
+
+            public static class Wire
+            {
+                public static void Register(IServiceCollection services)
+                    => services.AddSimpleMediatorGenerated(o =>
+                    {
+                        o.RegisterAssembly(typeof(Wire).Assembly);
+                        o.AddBehavior(typeof(NewResponseBehavior<,>));
+                    });
+            }
+            """);
+
+        Assert.Empty(result.CompilationErrors);
+        Assert.Contains("NewResponseBehavior<global::EnumReq, global::Mode>", result.Registrations, StringComparison.Ordinal);
+        Assert.DoesNotContain("NewResponseBehavior<global::ArrayReq", result.Registrations, StringComparison.Ordinal);
+        Assert.DoesNotContain("NewResponseBehavior<global::InterfaceReq", result.Registrations, StringComparison.Ordinal);
+        Assert.DoesNotContain("NewResponseBehavior<global::DelegateReq", result.Registrations, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void New_constraint_excludes_derived_class_with_inherited_required_member()
+    {
+        var result = Run(Composition + """
+            public class BaseReq
+            {
+                public required string TenantId { get; init; }
+            }
+
+            public sealed class DerivedReq : BaseReq, IRequest<int> { }
+            public sealed class PlainReq : IRequest<int> { }
+
+            public sealed class NewRequestBehavior<TRequest, TResponse> : IPipelineBehavior<TRequest, TResponse>
+                where TRequest : IRequest<TResponse>, new()
+            {
+                public Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken cancellationToken)
+                    => next(cancellationToken);
+            }
+
+            public static class Wire
+            {
+                public static void Register(IServiceCollection services)
+                    => services.AddSimpleMediatorGenerated(o =>
+                    {
+                        o.RegisterAssembly(typeof(Wire).Assembly);
+                        o.AddBehavior(typeof(NewRequestBehavior<,>));
+                    });
+            }
+            """);
+
+        Assert.Empty(result.CompilationErrors);
+        Assert.Contains("NewRequestBehavior<global::PlainReq, int>", result.Registrations, StringComparison.Ordinal);
+        Assert.DoesNotContain("NewRequestBehavior<global::DerivedReq", result.Registrations, StringComparison.Ordinal);
+    }
 }

@@ -41,6 +41,21 @@ internal static class OpenGenericRegistrationRules
                 implementedInterface.IsGenericType &&
                 implementedInterface.GetGenericTypeDefinition() == serviceTypeDefinition);
 
+    internal static bool CanRegisterAnyWithNativeResolution(
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.Interfaces)] Type implementationType,
+        Type serviceTypeDefinition)
+    {
+        foreach (var implementedInterface in implementationType.GetInterfaces())
+        {
+            if (CanRegisterWithNativeResolution(implementationType, implementedInterface, serviceTypeDefinition))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     internal static bool CanRegisterWithNativeResolution(
         Type implementationType,
         Type implementedInterface,

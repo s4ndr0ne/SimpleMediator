@@ -44,13 +44,17 @@ public class Mediator : IMediator
     public Mediator(IServiceProvider serviceProvider)
     {
         _serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
-        var configuration = serviceProvider.GetService<MediatorConfiguration>();
+        // When AddSimpleMediator / AddSimpleMediatorGenerated was called, MediatorRuntimeCache is
+        // registered as a singleton and already owns EffectiveConfiguration, so resolving it first
+        // avoids a second DI lookup on every transient IMediator/ISender/IPublisher resolution.
+        var runtimeCache = serviceProvider.GetService<MediatorRuntimeCache>();
+        var effectiveConfiguration = runtimeCache?.EffectiveConfiguration ?? serviceProvider.GetService<MediatorConfiguration>();
 
         // A mediator resolved from the root provider keeps using the root provider forever, so
         // every scoped service it touches (DbContext, unit of work, tenant context) collapses into
         // one process-wide instance shared by concurrent requests. Fail fast instead of letting
         // that happen silently in production.
-        if (configuration is { RequireScopedMediator: true } &&
+        if (effectiveConfiguration is { RequireScopedMediator: true } &&
             ServiceProviderScopeFacts.IsRootProvider(serviceProvider))
         {
             throw new MediatorScopeException(
@@ -66,7 +70,7 @@ public class Mediator : IMediator
         // Without any registration the only way to build wrappers is reflection, and under Native AOT
         // that fails on the first value-type request or response with an opaque NotSupportedException.
         // Fail here instead, with the fix.
-        if (configuration is null && !System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+        if (effectiveConfiguration is null && !System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
         {
             throw new InvalidOperationException(
                 "SimpleMediator 'Mediator' was constructed from a service provider without any SimpleMediator registration. " +
@@ -81,9 +85,6 @@ public class Mediator : IMediator
         // so a directly constructed mediator keeps its own. When AddSimpleMediator registered
         // MediatorRuntimeCache, each built ServiceProvider owns an isolated cache instance even if
         // multiple providers were built from the same IServiceCollection.
-        var runtimeCache = serviceProvider.GetService<MediatorRuntimeCache>();
-        var effectiveConfiguration = runtimeCache?.EffectiveConfiguration ?? configuration;
-
         _requestHandlerWrappers = runtimeCache?.RequestHandlerWrappers
             ?? effectiveConfiguration?.RequestHandlerWrappers
             ?? new WrapperCache<(Type Request, Type Response)>();

@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.4.1] - 2026-12-14
+
+### Fixed
+- **Registration — keyed services crash & instance/factory behavior lifetime conflict detection:** `ServiceCollectionExtensions.AddBehaviorDescriptor`, `ValidateSimpleMediator`, `MergeConfiguration`, and `MediatorRegistrationValidator.GetConfiguration` now skip keyed `ServiceDescriptor` entries before inspecting `ImplementationType`/`ImplementationInstance`, preventing `InvalidOperationException` on .NET 8+ when keyed services share the same `ServiceType`; `AddBehaviorDescriptor` also inspects `ImplementationInstance.GetType()` and typed `ImplementationFactory` return types so conflicting behavior lifetimes are detected consistently with `TryAddEnumerable`.
+- **Registration — modular custom open-generic handler lifetime conflicts:** `MergeConfiguration` now preserves first-wins ordering and throws `InvalidOperationException` when multiple modular `AddSimpleMediator` calls discover the same custom-mapped open-generic request handler with conflicting lifetimes, instead of silently overwriting the first registration.
+- **Registration — deterministic open-generic interface matching:** `SimpleMediatorOptions.Add*Behavior` and `MediatorRegistrationValidator.ValidateOpenGenericRegistrations` now check all implemented interfaces matching the service definition (`CanRegisterAnyWithNativeResolution`) instead of relying on `.FirstOrDefault()` reflection order.
+- **Source Generator — `where T : new()` constraint validation (`CS0310` / `CS9040`):** `ModelBuilder.SatisfiesNewConstraint` now accepts `Enum` types and rejects arrays, interfaces, and delegates instead of closing open-generic handlers/behaviors over them (`CS0310`); `ModelBuilder.HasRequiredMembers` now walks the full `BaseType` hierarchy so derived classes inheriting `required` members without `[SetsRequiredMembers]` are not closed under `new()` (`CS9040`).
+
+### Changed
+- **Performance (Startup — reflection-based validation):** `MediatorRegistrationValidator.ValidateConcreteImplementations` now validates `[ActivatorUtilitiesConstructor]` uniqueness and unsupported constructor parameter shapes directly via reflection instead of compiling and discarding an `ActivatorUtilities.CreateFactory` expression tree for every closed handler/behavior on every `AddSimpleMediator` call.
+- **Performance (Startup — $O(N)$ source-generated registration):** `GeneratedMediatorRegistry` now deduplicates handlers and behaviors in $O(1)$ via `HashSet` and indexes handlers by `Assembly` (`HandlersByAssembly`), eliminating $O(N^2)$ list scans and $O(A \cdot H)$ cross-assembly filtering during `AddSimpleMediatorGenerated`.
+- **Performance (Runtime hot path — `Mediator`, `Send`, `Publish`, and `OpenGenericLifetimeStore`):**
+  - `Mediator` now resolves `MediatorRuntimeCache` first and reuses its `EffectiveConfiguration`, cutting a redundant DI lookup on every transient `IMediator`/`ISender`/`IPublisher` resolution.
+  - `RequestHandlerWrapperImpl.HandleFastPath` invokes single `IValueTaskRequestHandler<TRequest, TResponse>` instances directly when dispatched through `Send()`, avoiding per-call `ValueTaskRequestHandlerAdapter` allocations.
+  - `NotificationHandlerWrapperImpl` adds a handler-count probe (zero-DI short-circuit for 0 handlers, `GetService<T>()` for 1 handler), a single-behavior fast path, and allocation-minimal step classes (`TerminalNotificationStep`, `NotificationBehaviorStep`) in place of nested closures.
+  - `OpenGenericLifetimeStore` now stores cached instances in a `ConcurrentDictionary`, making concurrent reads on `OpenGenericSingletonLifetimeStore` lock-free.
+
 ## [4.4.0] - 2026-11-30
 
 ### Added

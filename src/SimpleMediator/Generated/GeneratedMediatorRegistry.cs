@@ -31,9 +31,13 @@ public sealed class GeneratedMediatorRegistry
 
     internal HashSet<Assembly> ScannedAssemblies { get; } = new();
 
-    internal List<(Type DeclaredType, Func<ServiceLifetime, ServiceDescriptor> Descriptor)> Handlers { get; } = new();
+    internal Dictionary<Assembly, List<(Type DeclaredType, Func<ServiceLifetime, ServiceDescriptor> Descriptor)>> HandlersByAssembly { get; } = new();
+
+    private readonly HashSet<(Type DeclaredType, Func<ServiceLifetime, ServiceDescriptor> Descriptor)> _handlerSet = new();
 
     internal Dictionary<Type, List<Func<ServiceLifetime, ServiceDescriptor>>> Behaviors { get; } = new();
+
+    private readonly Dictionary<Type, HashSet<Func<ServiceLifetime, ServiceDescriptor>>> _behaviorSets = new();
 
     /// <summary>
     /// Every behavior type the generator discovered, even one that closed over no message at
@@ -95,9 +99,16 @@ public sealed class GeneratedMediatorRegistry
     {
         Infrastructure.ThrowHelper.ThrowIfNull(declaredType);
         var entry = (declaredType, DescriptorFactory<TService, TImplementation>.Create);
-        if (!Handlers.Contains(entry))
+        if (_handlerSet.Add(entry))
         {
-            Handlers.Add(entry);
+            var assembly = declaredType.Assembly;
+            if (!HandlersByAssembly.TryGetValue(assembly, out var assemblyHandlers))
+            {
+                assemblyHandlers = new List<(Type DeclaredType, Func<ServiceLifetime, ServiceDescriptor> Descriptor)>();
+                HandlersByAssembly.Add(assembly, assemblyHandlers);
+            }
+
+            assemblyHandlers.Add(entry);
         }
     }
 
@@ -121,8 +132,14 @@ public sealed class GeneratedMediatorRegistry
             Behaviors.Add(behaviorType, descriptors);
         }
 
+        if (!_behaviorSets.TryGetValue(behaviorType, out var descriptorSet))
+        {
+            descriptorSet = new HashSet<Func<ServiceLifetime, ServiceDescriptor>>();
+            _behaviorSets.Add(behaviorType, descriptorSet);
+        }
+
         var factory = DescriptorFactory<TService, TImplementation>.Create;
-        if (!descriptors.Contains(factory))
+        if (descriptorSet.Add(factory))
         {
             descriptors.Add(factory);
         }
